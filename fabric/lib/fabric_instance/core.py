@@ -334,6 +334,8 @@ def read_json(path: Path) -> Optional[Any]:
         return json.loads(Path(path).read_text(encoding="utf-8"))
     except FileNotFoundError:
         return None
+    except PermissionError:
+        raise LayerError("no_access", f"{Path(path).name} is readable by root only: run it with sudo")
     except (ValueError, UnicodeDecodeError):
         raise LayerError("state_corrupt", f"{Path(path).name} is not readable JSON")
 

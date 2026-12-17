@@ -156,13 +156,13 @@ def fb(r, runner=None, **kw):
     return Firstboot(r.paths, runner=runner or DryRunner(), **kw)
 
 
-def consent_cli(r) -> int:
+def consent_cli(r, account="psp_fixture0001") -> int:
     """What the person runs at the machine once it names the account: `fabric-instance consent`."""
     from fabric_instance import cli
     import contextlib
     import io
     with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-        return cli.main(["--root", str(r.root), "consent"])
+        return cli.main(["--root", str(r.root), "consent", "--account", account])
 
 
 class PairingFlowTest(unittest.TestCase):
@@ -1005,9 +1005,12 @@ class SecondReviewTest(unittest.TestCase):
             self.r.put_seed(seed_for(door))
             fb(self.r).run()
             self.assertEqual(consent_cli(self.r), 1, "nothing to accept before the machine names the account")
+            self.assertNotIn("psp_fixture0001", self.r.paths.issue.read_text())
             door.confirm(read_json(self.r.paths.pending)["userCode"])
             self.assertEqual(fb(self.r).run()["code"], "consent_pending")
-            self.assertIn("account personal", self.r.paths.issue.read_text())
+            self.assertIn("account psp_fixture0001 (personal, role owner)", self.r.paths.issue.read_text())
+            self.assertEqual(consent_cli(self.r, account="psp_someone_else"), 1, "another account is never accepted")
+            self.assertFalse((self.r.paths.state / "consent").exists())
             self.assertEqual(consent_cli(self.r), 0)
             self.assertEqual(fb(self.r).run()["state"], "done")
             self.assertFalse((self.r.paths.state / "consent").exists())
@@ -1468,7 +1471,7 @@ class FifthRoundTest(unittest.TestCase):
             finally:
                 other.close()
 
-    def test_firstboot_waits_for_the_clock_and_generalise_drops_the_agent_record(self):
+    def test_firstboot_orders_after_time_sync_and_generalise_drops_the_agent_record(self):
         unit = (LAYER / "system/fabric-instance-firstboot.service").read_text()
         self.assertRegex(unit, r"(?m)^After=.*time-sync\.target")
         self.assertRegex(unit, r"(?m)^Wants=.*time-sync\.target")
@@ -1505,4 +1508,136 @@ class FifthRoundTest(unittest.TestCase):
             self.assertEqual(read_json(self.r.paths.pending)["userCode"], p["userCode"])
             self.assertEqual(fb(self.r).run()["state"], "done")
             self.assertEqual(len(door.requests), 1)
+
+
+class SixthRoundTest(unittest.TestCase):
+    """Independent review round 6 at 2cce366f."""
+
+    def setUp(self):
+        self.r = Root()
+
+    def tearDown(self):
+        self.r.close()
+
+    def test_pair_shows_the_code_before_it_waits(self):
+        with FakeDoor() as door:
+            self.r.put_seed(seed_for(door))
+            said = []
+
+            def sleep(_s):
+                self.assertTrue(said and "enter code" in said[0], "the code is shown before the first wait")
+                raise LayerError("pairing_timeout", "stop the test wait")
+            out = fb(self.r, announce=said.append, max_wait_s=60, sleep=sleep).run()
+            self.assertEqual(out["code"], "pairing_timeout")
+            self.assertIn(read_json(self.r.paths.pending)["userCode"], said[0])
+
+    def test_the_offer_names_the_owner_and_consent_needs_it_without_a_terminal(self):
+        from fabric_instance import cli
+        import contextlib
+        import io
+        with FakeDoor() as door:
+            self.r.put_seed(seed_for(door))
+            fb(self.r).run()
+            door.confirm(read_json(self.r.paths.pending)["userCode"])
+            said = []
+            self.assertEqual(fb(self.r, announce=said.append).run()["code"], "consent_pending")
+            self.assertIn("psp_fixture0001", said[-1])
+            err = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                rc = cli.main(["--root", str(self.r.root), "consent"])  # stdin is not a terminal here
+            self.assertEqual(rc, 1)
+            self.assertIn("--account", err.getvalue())
+            self.assertFalse((self.r.paths.state / "consent").exists())
+            st = cli._status(self.r.paths)
+            self.assertEqual(st["pairing"]["offer"]["owner"], "psp_fixture0001")
+
+    def test_a_seed_step_cut_after_the_copy_resumes(self):
+        with FakeDoor() as door:
+            seed = seed_for(door, "cloud", secret=new_secret())
+            src = self.r.put_seed(seed, where="etc")
+            from fabric_instance.core import write_json
+            write_json(self.r.paths.seed_copy, seed)
+            src.unlink()  # the run was cut here: copy made, outside copy gone, step not marked
+            os.environ["FABRIC_INSTANCE_SEED_DIRS"] = str(self.r.root / "nowhere")
+            out = fb(self.r).run()
+            self.assertNotEqual(out.get("at_step"), "seed", out)
+            self.assertTrue((self.r.paths.steps / "seed").exists())
+
+    def test_a_crash_after_the_instance_record_cleans_up_on_the_next_run(self):
+        with FakeDoor() as door:
+            seed = seed_for(door, "cloud", secret=new_secret())
+            self.r.put_seed(seed)
+            fb(self.r).run()
+            door.confirm_cloud(seed["pairing"]["cloudId"])
+            self.assertEqual(fb(self.r).run()["state"], "done")
+            from fabric_instance.core import write_json
+            write_json(self.r.paths.pending, {"requestId": "x", "mode": "cloud", "userCode": "AAAA-AAAA",
+                                              "fingerprint": "f", "confirmAt": door.url})
+            self.r.paths.issue.parent.mkdir(parents=True, exist_ok=True)
+            self.r.paths.issue.write_text("Fabric: stale\n")
+            (self.r.paths.steps / "pair").unlink()
+            (self.r.paths.steps / "done").unlink()
+            fb(self.r).run()
+            self.assertFalse(self.r.paths.pending.exists())
+            self.assertFalse(self.r.paths.issue.exists())
+
+    def test_a_cloud_retry_that_adopts_the_doors_request_shows_no_wrong_code(self):
+        with FakeDoor() as door:
+            seed = seed_for(door, "cloud", secret=new_secret())
+            self.r.put_seed(seed)
+            door.drop_reply.add("request")
+            from fabric_instance.door import Door
+            real, calls = Door.request, []
+
+            def once_unreachable(s_, msg, provision_secret=None):
+                calls.append(1)
+                return real(s_, msg, provision_secret=provision_secret)
+            Door.request = once_unreachable
+            try:
+                fb(self.r).run()
+            finally:
+                Door.request = real
+            self.assertEqual(len(door.requests), 1)
+            pending = read_json(self.r.paths.pending)
+            self.assertIsNone(pending["userCode"])
+            self.assertNotIn("code ", self.r.paths.issue.read_text())
+
+    def test_status_without_root_says_so_plainly(self):
+        with FakeDoor() as door:
+            self.r.put_seed(seed_for(door))
+            fb(self.r).run()
+        os.chmod(self.r.paths.pending, 0)
+        try:
+            p = subprocess.run([str(LAYER / "bin/fabric-instance"), "--root", str(self.r.root), "status"],
+                               capture_output=True, text=True)
+        finally:
+            os.chmod(self.r.paths.pending, 0o600)
+        if os.geteuid() == 0:
+            self.skipTest("root reads every file")
+        self.assertEqual(p.returncode, 1, p.stderr)
+        self.assertIn("no_access", p.stderr)
+        self.assertNotIn("Traceback", p.stderr)
+
+    def test_a_running_sshd_is_reloaded_on_the_keys_only_settings(self):
+        import unittest.mock as mock
+        from fabric_instance import firstboot as fbm
+
+        class Live(DryRunner):
+            def output(self, argv):
+                self.calls.append(list(argv))
+                return "\n".join(fbm.SSHD_EXPECT) + "\n"
+
+        class LiveBoot(fbm.Firstboot):
+            def live(self):
+                return True
+        runner = Live(present={"sshd", "systemctl"})
+        f = LiveBoot(self.r.paths, runner=runner)
+        f.seed = {"ssh": {"authorizedKeys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBy test"]}}
+        with mock.patch.object(fbm.pwd, "getpwnam", return_value=None):
+            f.step_ssh()
+        self.assertIn(["systemctl", "reload-or-restart", "sshd.service"], runner.calls)
+
+    def test_the_request_carries_the_seeds_hostname(self):
+        from fabric_instance import firstboot as fbm
+        self.assertLess(fbm.STEPS.index("hostname"), fbm.STEPS.index("request"))
 

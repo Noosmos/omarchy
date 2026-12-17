@@ -112,7 +112,7 @@ def drop_secret(paths: Paths) -> None:
 
 
 def start(paths: Paths, seed: dict, door: Door, key: DeviceKey, now: Optional[_dt.datetime] = None,
-          image_digest: Optional[str] = None) -> dict:
+          image_digest: Optional[str] = None, announce: Optional[Callable[[str], None]] = None) -> dict:
     t = now or utcnow()
     if image_digest is not None and not DIGEST_RE.match(image_digest):
         raise LayerError("image_digest", "the image manifest digest is sha256:<64 hex>")
@@ -149,25 +149,41 @@ def start(paths: Paths, seed: dict, door: Door, key: DeviceKey, now: Optional[_d
         if not (answer.get("existing") and isinstance(rid, str) and ULID_RE.match(rid)):
             raise LayerError("door_mismatch", "the door answered for another request")
         pending["requestId"] = rid  # the door's live pairing for this key, made by an earlier attempt
+        # its code was derived from that attempt's nonce, which this answer does not name: no code is shown rather
+        # than a wrong one (a cloud VM is confirmed on the order, without typing a code)
+        pending["userCode"] = None
     pending.update({"expiresAt": answer.get("expiresAt"), "pollAfterSeconds": answer.get("pollAfterSeconds") or 5,
                     "sent": True})
     write_json(paths.pending, pending)
-    show_code(paths, pending)
+    show_code(paths, pending, announce)
     return pending
 
 
-def show_code(paths: Paths, pending: dict) -> None:
-    """The code on the console before login (getty reads /etc/issue.d) and in a runtime file for the desktop."""
+def account_text(offer: dict) -> str:
+    """The account a grant binds to, as the person at the machine reads it: the owner id first (what tells one
+    person's account from another's), then the subject, the estate and the role."""
+    estate = f", estate {offer['estate']}" if offer.get("estate") else ""
+    return (f"account {offer.get('owner') or offer.get('subject')} ({offer.get('subject')}{estate}, "
+            f"role {offer.get('role')})")
+
+
+def show_code(paths: Paths, pending: dict, announce: Optional[Callable[[str], None]] = None) -> None:
+    """The code where the person can read it: `fabric-instance status`, the runtime file
+    /run/fabric-instance/pairing.txt, text consoles (getty reads /etc/issue.d; Omarchy's graphical greeter does not),
+    and the terminal of `fabric-instance pair` (announce) as soon as it is known, not after the wait."""
+    code = f"code {pending['userCode']}, " if pending.get("userCode") else ""
     if pending["mode"] == "cloud":
         text = (f"Fabric: confirm this machine in your account at {pending['confirmAt']} "
-                f"(code {pending['userCode']}, device {pending['fingerprint']})\n")
+                f"({code}device {pending['fingerprint']})\n")
     elif pending.get("offer"):
         o = pending["offer"]
-        text = (f"Fabric: code {pending['userCode']} was entered for account {o.get('subject')} (role {o.get('role')}), "
-                f"instance {o.get('instance')}. If that is you, accept here: sudo fabric-instance consent\n")
+        text = (f"Fabric: code {pending['userCode']} was entered for {account_text(o)}, instance {o.get('instance')}. "
+                f"If that is your account, accept here: sudo fabric-instance consent --account {o.get('owner') or o.get('subject')}\n")
     else:
         text = (f"Fabric: to pair this machine open {pending['confirmAt']} and enter code {pending['userCode']} "
-                f"(device {pending['fingerprint']}); this screen then names the account to accept\n")
+                f"(device {pending['fingerprint']}); `fabric-instance status` then names the account to accept\n")
+    if announce is not None:
+        announce(text.rstrip("\n"))
     for path in (paths.issue, paths.run_dir / "pairing.txt"):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
@@ -207,7 +223,8 @@ def check_grant(paths: Paths, grant: dict, seed: dict, key: DeviceKey, pending: 
 
 def finish(paths: Paths, seed: dict, door: Door, key: DeviceKey, *, sleep: Callable[[float], None] = time.sleep,
            max_wait_s: float = 600.0, now: Callable[[], _dt.datetime] = utcnow,
-           consent: Callable[[dict], bool] = lambda grant: True) -> dict:
+           consent: Callable[[dict], bool] = lambda grant: True,
+           announce: Optional[Callable[[str], None]] = None) -> dict:
     """Poll until the door grants, check the grant, ask consent (local mode), record it, acknowledge it, finish.
 
     The grant and the ack's content are stored before the ack, so a lost ack answer is repeated on the next run (the
@@ -234,7 +251,7 @@ def finish(paths: Paths, seed: dict, door: Door, key: DeviceKey, *, sleep: Calla
             # the door holds this request, but its first answer was lost or a reboot cleared /run: show the code now
             pending["sent"] = True
             write_json(paths.pending, pending)
-            show_code(paths, pending)
+            show_code(paths, pending, announce)
         if state == "granted":
             break
         if state in ("denied", "expired"):
@@ -259,12 +276,13 @@ def finish(paths: Paths, seed: dict, door: Door, key: DeviceKey, *, sleep: Calla
         # Nobody has answered at the machine yet: no ack, the grant stays at the door until it expires. The machine
         # names the account the code was entered for, and an unattended consent is given for this grant only.
         acc, inst = grant.get("account") or {}, grant.get("instance") or {}
-        offer = {"grantId": grant["grantId"], "subject": acc.get("subject"), "role": acc.get("role"),
+        offer = {"grantId": grant["grantId"], "owner": acc.get("owner"), "subject": acc.get("subject"),
+                 "estate": acc.get("estate"), "role": acc.get("role"),
                  "instance": inst.get("name") or grant.get("instanceId"), "expiresAt": grant.get("expiresAt")}
         if pending.get("offer") != offer:
             pending["offer"] = offer
             write_json(paths.pending, pending)
-            show_code(paths, pending)
+            show_code(paths, pending, announce)
         raise LayerError("consent_pending", "the binding waits for the person at this machine: fabric-instance consent")
     accepted = bool(answer)
     if parse_iso(grant["expiresAt"]) <= now():  # the person took longer than the grant lives

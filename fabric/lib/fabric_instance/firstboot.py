@@ -27,7 +27,8 @@ from .core import (DeviceKey, LayerError, Paths, _secret_file, append_jsonl, iso
                    utcnow, validate_seed, write_json)
 from .door import NO_REDIRECT, Door
 
-STEPS = ("identity", "seed", "request", "datavolume", "hostname", "ssh", "agents", "pair", "beacon", "done")
+# hostname before request: the door shows the request's hostname next to the code, so it is the seed's, not the image's
+STEPS = ("identity", "seed", "hostname", "request", "datavolume", "ssh", "agents", "pair", "beacon", "done")
 REQUEST_RETRY_S = (5, 10, 20, 30, 30, 30)  # the early cloud request: about two minutes of retries
 SSHD_DROPIN = "etc/ssh/sshd_config.d/05-fabric-instance.conf"
 SSHD_HARDENING = ("# Fabric instance: SSH by key only (written by fabric-instance first boot)\n"
@@ -96,7 +97,9 @@ class Runner:
 class Firstboot:
     def __init__(self, paths: Paths, runner: Optional[Runner] = None, door: Optional[Door] = None,
                  sleep: Optional[Callable[[float], None]] = None, now: Callable[[], _dt.datetime] = utcnow,
-                 max_wait_s: float = 600.0, consent: Optional[Callable[[dict], bool]] = None):
+                 max_wait_s: float = 600.0, consent: Optional[Callable[[dict], bool]] = None,
+                 announce: Optional[Callable[[str], None]] = None):
+        self.announce = announce  # `fabric-instance pair` prints the code and the account here as soon as known
         self.paths = paths
         self.runner = runner or Runner()
         self._door = door
@@ -149,6 +152,11 @@ class Firstboot:
     # -- steps
     def step_seed(self) -> None:
         src = locate_seed(self.paths)
+        if src is None:
+            # a run cut after the copy was made and the outside copy removed, before this step was marked: resume
+            copy = read_json(self.paths.seed_copy)
+            if isinstance(copy, dict) and not validate_seed(copy, self.now()):
+                return
         label = self.paths.root / "dev/disk/by-label/cidata"
         if src is None and label.exists() and self.live():
             # the seed drive appeared after the cidata unit's one-time check: mount it now, read-only
@@ -336,7 +344,9 @@ class Firstboot:
                     self.log("ssh", "skipped", "keys-only-unverified")  # sshd stays as it was: never opened unchecked
                     return
             if self.runner.which("systemctl"):
-                self.runner.run(["systemctl", "enable", "--now", "sshd.service"], check=False)
+                self.runner.run(["systemctl", "enable", "sshd.service"], check=False)
+                # a sshd already running reads the keys-only drop-in only when reloaded
+                self.runner.run(["systemctl", "reload-or-restart", "sshd.service"], check=False)
             if self.runner.which("ufw"):
                 self.runner.run(["ufw", "allow", "ssh"], check=False)
 
@@ -376,7 +386,8 @@ class Firstboot:
                 failed.append(a)
         # One transaction, as Omarchy's own omarchy-pkg-add does it: no system upgrade here, that is `omarchy update`
         # (snapshot first, migrations; design D7). A clone whose package lists are too old to install from records the
-        # agents as failed, and the beacon's `agents-installed` check names it until an update.
+        # agents as failed, and the beacon's `agents-installed` check names it; nothing retries the install by itself
+        # yet (the person or the update path installs them).
         if packages and self.runner.run(["pacman", "-S", "--noconfirm", "--needed", "--", *packages.values()],
                                         check=False) != 0:
             failed.extend(packages)
@@ -400,7 +411,8 @@ class Firstboot:
     def _start_pairing(self) -> None:
         digest_file = self.paths.root / "usr/share/fabric-instance/image-manifest.digest"
         digest = digest_file.read_text(encoding="utf-8").strip() if digest_file.is_file() else None
-        pairing.start(self.paths, self.seed, self.door(), self.key(), now=self.now(), image_digest=digest or None)
+        pairing.start(self.paths, self.seed, self.door(), self.key(), now=self.now(), image_digest=digest or None,
+                      announce=self.announce)
 
     def step_request(self) -> None:
         """A cloud VM sends its pairing request before the slow steps: the door accepts a cloud request only within 30
@@ -425,7 +437,11 @@ class Firstboot:
 
     def step_pair(self) -> None:
         if read_json(self.paths.instance):
-            pairing.drop_secret(self.paths)  # a crash after the record and before the drop leaves no secret behind
+            # a crash after the record and before the clean-up leaves no secret, pending pairing or shown code behind
+            pairing.drop_secret(self.paths)
+            if self.paths.pending.exists():
+                self.paths.pending.unlink()
+            pairing.clear_code(self.paths)
             return
         failed = read_json(self.paths.state / pairing.CLOUD_FAILED)
         if failed:  # refused for good: never resend the provisioning secret
@@ -437,6 +453,7 @@ class Firstboot:
         if self.sleep is not None:
             kw["sleep"] = self.sleep
         kw["consent"] = self.consent
+        kw["announce"] = self.announce
         # A denied or expired request removes its pending file, so the unit's next run asks again with a new code.
         pairing.finish(self.paths, self.seed, self.door(), key, **kw)
         pairing.drop_secret(self.paths)  # single use: the door dropped its hash at the claim

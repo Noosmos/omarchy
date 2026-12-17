@@ -3,7 +3,8 @@
     fabric-instance seed-check <file>        validate a fabric-node-seed/2 of role instance (prints problems, never values)
     fabric-instance firstboot [--max-wait S] run or resume the first-boot steps (the systemd unit runs this)
     fabric-instance pair --seed <file>       pair this machine now, at its keyboard (local mode: asks consent)
-    fabric-instance consent                  accept the next pairing grant for this machine, once (local mode)
+    fabric-instance consent [--account ID]   accept the grant the machine names (local mode): asks on a terminal;
+                                             without one, --account must equal the account it names
     fabric-instance beacon                   send one signed health beacon (the timer runs this)
     fabric-instance status [--json]          the steps, the pairing code if one is waiting, the instance id
     fabric-instance generalise               mark a build VM's disk as a generic image before it is captured
@@ -35,7 +36,8 @@ def _status(paths: Paths) -> dict:
             "steps": {s: (paths.steps / s).exists() for s in STEPS},
             "instanceId": local.get("instanceId"), "paired": bool(local), "state": local.get("state"),
             "pairing": ({"userCode": pending.get("userCode"), "fingerprint": pending.get("fingerprint"),
-                         "confirmAt": pending.get("confirmAt"), "expiresAt": pending.get("expiresAt")}
+                         "confirmAt": pending.get("confirmAt"), "expiresAt": pending.get("expiresAt"),
+                         "offer": pending.get("offer")}
                         if pending else None),
             "lastBeaconAt": local.get("lastBeaconAt"), "seq": local.get("seq")}
 
@@ -55,7 +57,8 @@ def main(argv=None) -> int:
     st = sub.add_parser("status")
     st.add_argument("--json", action="store_true")
     sub.add_parser("generalise")
-    sub.add_parser("consent")
+    co = sub.add_parser("consent")
+    co.add_argument("--account", help="the account id the machine names; required without a terminal")
     a = ap.parse_args(argv)
     paths = Paths(a.root)
     try:
@@ -80,15 +83,34 @@ def main(argv=None) -> int:
             return EX_TEMPFAIL if out.get("code") in ("pairing_timeout", "door_unreachable", "consent_pending",
                                                       "busy") else 1
         if a.cmd == "consent":
+            from .pairing import account_text
             offer = (read_json(paths.pending) or {}).get("offer")
             if not offer:
                 print("consent: nothing to accept yet; once the code is entered on the website this machine names the "
                       "account, then run this again", file=sys.stderr)
                 return 1
+            ident = offer.get("owner") or offer.get("subject")
+            print(f"The code was entered for {account_text(offer)}; this machine would run instance "
+                  f"{offer.get('instance')} for it.")
+            if a.account is not None:
+                if a.account != ident:
+                    print(f"consent: the machine names account {ident}, not {a.account}; nothing recorded",
+                          file=sys.stderr)
+                    return 1
+            elif sys.stdin.isatty():
+                try:
+                    if input("Accept? [y/N] ").strip().lower() not in ("y", "yes"):
+                        print("consent: not accepted; nothing recorded")
+                        return 1
+                except EOFError:
+                    return 1
+            else:
+                print("consent: no terminal to ask on; pass --account with the account id named above", file=sys.stderr)
+                return 1
             paths.state.mkdir(parents=True, exist_ok=True)
-            write_json(paths.state / "consent", {"grantId": offer["grantId"], "by": "the person at this machine"})
-            print(f"consent recorded: instance {offer.get('instance')} for account {offer.get('subject')} "
-                  f"(role {offer.get('role')}), this grant only")
+            write_json(paths.state / "consent", {"grantId": offer["grantId"], "account": ident,
+                                                 "by": "the person at this machine"})
+            print(f"consent recorded for this grant only (instance {offer.get('instance')}, account {ident})")
             return 0
         if a.cmd == "pair":
             doc = load_seed(a.seed)
@@ -101,16 +123,18 @@ def main(argv=None) -> int:
                 write_json(paths.etc_seed, doc)
 
             def ask(grant: dict) -> bool:
+                from .pairing import account_text
                 acc = grant.get("account") or {}
                 inst = grant.get("instance") or {}
-                print(f"This machine will run instance {inst.get('name') or grant.get('instanceId')} "
-                      f"for {acc.get('subject')} (role {acc.get('role')}).")
+                print(f"This machine will run instance {inst.get('name') or grant.get('instanceId')} for "
+                      + account_text({"owner": acc.get("owner"), "subject": acc.get("subject"),
+                                      "estate": acc.get("estate"), "role": acc.get("role")}) + ".")
                 try:
                     return input("Accept? [y/N] ").strip().lower() in ("y", "yes")
                 except EOFError:
                     return False
 
-            fb = Firstboot(paths, max_wait_s=a.max_wait, consent=ask)
+            fb = Firstboot(paths, max_wait_s=a.max_wait, consent=ask, announce=lambda t: print(t, flush=True))
             out = fb.run()
             p = read_json(paths.pending)  # only a live pairing: an expired one's code is never shown
             if out["state"] != "done" and p:
@@ -194,7 +218,8 @@ def main(argv=None) -> int:
             print("generalised: the next boot makes a new identity and reads a new seed")
             return 0
     except LayerError as exc:
-        print(f"{exc.code}: refused", file=sys.stderr)
+        # only the layer's own fixed texts are printed, never a value
+        print(str(exc) if exc.code in ("no_access", "state_corrupt") else f"{exc.code}: refused", file=sys.stderr)
         return 1
     return 2
 

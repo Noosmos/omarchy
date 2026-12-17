@@ -78,8 +78,11 @@ folder) as soon as it is paired. A copy the machine cannot delete may remain whe
 The door key is pinned by the seed: a grant signed by any other key is refused, and no door call follows a redirect.
 
 A local machine binds only when the person at it accepts: at the `pair` prompt, or, while the first-boot unit waits,
-with `sudo fabric-instance consent` once the login screen names the account the code was entered for. That consent
-holds for that one grant: it goes with its request when the request ends, so it never accepts a later code or an
+with `sudo fabric-instance consent` once the machine names the account the code was entered for. The code and,
+later, the account (owner id, subject, estate, role) are shown by `fabric-instance status`, in
+`/run/fabric-instance/pairing.txt` and on text consoles (`/etc/issue.d`; Omarchy's graphical greeter does not read it),
+and `fabric-instance pair` prints them in its terminal as soon as they are known. `consent` shows the account and asks
+on a terminal; without one it needs `--account` with the id the machine names. That consent holds for that one grant: it goes with its request when the request ends, so it never accepts a later code or an
 account the person did not see. The unit never refuses for them.
 
 Agents: for each agent the seed names, first boot asks `omarchy-install-ai-cli --package` for the package and installs
@@ -103,10 +106,10 @@ pairing only. A cloud VM keeps its key: the cloud pinned it.
 | Step | Machine | Door |
 | --- | --- | --- |
 | 1 | makes an Ed25519 device key and an X25519 key (0600) and sends `pairing-request/1`, self-signed, with a fresh ULID and a 32-byte nonce | checks the self-signature, the clock (300 s), that the key and nonce are new and the key was never used for another pairing; a cloud request also checks the Provision secret against its order |
-| 2 | derives the code: 40 bits of SHA-256(`fabric-pair-code/1`, 0x00, key, nonce) in Crockford base32, `XXXX-XXXX`; shows it with the key fingerprint on the login screen | derives the same code, so a relay that swaps the key changes the code |
+| 2 | derives the code: 40 bits of SHA-256(`fabric-pair-code/1`, 0x00, key, nonce) in Crockford base32, `XXXX-XXXX`; shows it with the key fingerprint (`pair`'s terminal, `fabric-instance status`, `/run/fabric-instance/pairing.txt`, text consoles) | derives the same code, so a relay that swaps the key changes the code |
 | 3 | polls with `fabric-call/1` signed headers at the door's pace | the person confirms: types the code (local) or presses confirm on the order (cloud) |
 | 4 | gets `pairing-grant/1`; checks the pinned door signature, the request, key, key id and nonce echoes, `oneTime`, a lifetime of at most 900 s (local) or 24 hours (cloud), no sealed items yet, the mode | |
-| 5 | local mode: asks the person at the machine to accept the binding (`fabric-instance pair`, or `fabric-instance consent` after the login screen names the account); with no answer yet it waits; acknowledges once | marks the grant consumed; a second read answers 410 |
+| 5 | local mode: asks the person at the machine to accept the binding (`fabric-instance pair`, or `fabric-instance consent` after the machine names the account); with no answer yet it waits; acknowledges once | marks the grant consumed; a second read answers 410 |
 | 6 | sends `instance-beacon/1` (counts and slugs only) on the grant's cadence; follows the cadence; records the desired state (acting on pause, read-only and delete on the machine is not built yet) | answers the desired state and cadence |
 
 ## Run the tests
