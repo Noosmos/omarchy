@@ -29,6 +29,21 @@ from .firstboot import STEPS, Firstboot
 
 EX_TEMPFAIL = 75
 EX_FINAL = 65
+WAITING = ("pairing_timeout", "door_unreachable", "consent_pending", "busy")  # exit 75: retry later
+
+
+def _remove_seed_ssh_keys(paths: Paths) -> None:
+    """The SSH keys a seed added (and only those; the machine's own users' keys stay)."""
+    added = read_json(paths.state / "ssh-keys-added.json") or {}
+    if added.get("keys"):
+        ak = paths.root / "home" / str(added.get("user")) / ".ssh/authorized_keys"
+        if ak.is_file():
+            keep = [ln for ln in ak.read_text(encoding="utf-8").splitlines(keepends=True)
+                    if ln.strip() not in set(added["keys"])]
+            ak.write_text("".join(keep), encoding="utf-8")
+    f = paths.state / "ssh-keys-added.json"
+    if f.exists():
+        f.unlink()
 
 
 def _status(paths: Paths) -> dict:
@@ -83,8 +98,7 @@ def main(argv=None) -> int:
                 return 0
             if out.get("code") == "cloud_claim_failed":
                 return EX_FINAL  # the unit does not restart on this one (RestartPreventExitStatus)
-            return EX_TEMPFAIL if out.get("code") in ("pairing_timeout", "door_unreachable", "consent_pending",
-                                                      "busy") else 1
+            return EX_TEMPFAIL if out.get("code") in WAITING else 1
         if a.cmd == "consent":
             from .pairing import account_text
             offer = (read_json(paths.pending) or {}).get("offer")
@@ -131,6 +145,8 @@ def main(argv=None) -> int:
 
             def ask(grant: dict) -> bool:
                 from .pairing import account_text
+                if fb._consent_file(grant):  # the person already accepted this grant with `fabric-instance consent`
+                    return True
                 acc = grant.get("account") or {}
                 inst = grant.get("instance") or {}
                 print(f"This machine will run instance {inst.get('name') or grant.get('instanceId')} for "
@@ -140,7 +156,9 @@ def main(argv=None) -> int:
                     return input("Accept? [y/N] ").strip().lower() in ("y", "yes")
                 except EOFError:
                     # no answer at all (no terminal, closed input): wait, never refuse for the person
-                    print("\nNo answer read; the machine keeps waiting. Accept later with: sudo fabric-instance consent")
+                    ident = acc.get("owner") or acc.get("subject")
+                    print(f"\nNo answer read; nothing was refused. Accept with `sudo fabric-instance consent --account "
+                          f"{ident}`, then run this `pair` again (or let the first-boot unit finish if it is enabled).")
                     return None
 
             fb = Firstboot(paths, max_wait_s=a.max_wait, consent=ask, announce=lambda t: print(t, flush=True))
@@ -151,8 +169,7 @@ def main(argv=None) -> int:
             elif out["state"] != "done" and p:
                 print("The code was entered; run this again to finish.")
             print(json.dumps(out, sort_keys=True))
-            return 0 if out["state"] == "done" else (EX_TEMPFAIL if out.get("code") in ("pairing_timeout", "busy")
-                                                      else 1)
+            return 0 if out["state"] == "done" else (EX_TEMPFAIL if out.get("code") in WAITING else 1)
         if a.cmd == "beacon":
             out = beacon_mod.send(paths, DeviceKey.load_or_create(paths.device_key, paths.kem_key))
             if out.get("cadenceChanged") and str(paths.root) == "/" and shutil.which("systemctl"):
@@ -186,7 +203,11 @@ def main(argv=None) -> int:
                 print("reset: this machine is paired; nothing changed", file=sys.stderr)
                 return 1
             from .pairing import clear_code
-            # only the layer's own pairing state: the next `pair` or first boot reads a seed and asks anew
+            # only the layer's own pairing state and what the old seed brought (its SSH keys, its agent record): the
+            # next `pair` or first boot reads a seed and applies it anew
+            _remove_seed_ssh_keys(paths)
+            if (paths.state / "agents.json").exists():
+                (paths.state / "agents.json").unlink()
             for f in (paths.pending, paths.seed_copy, paths.state / "grant.json", paths.state / "consent",
                       paths.state / "pairing-failed.json", paths.state / "sent-nonces.json", paths.device_key,
                       paths.kem_key, paths.etc_seed, paths.pending.with_name(paths.pending.name + ".corrupt")):
@@ -194,7 +215,7 @@ def main(argv=None) -> int:
                     f.unlink()
             if paths.steps.exists():
                 for f in paths.steps.iterdir():
-                    if f.name in ("seed", "request", "pair", "beacon", "done"):
+                    if f.name in ("seed", "hostname", "request", "pair", "ssh", "agents", "beacon", "done"):
                         f.unlink()
             clear_code(paths)
             print("reset: the unfinished pairing and its seed are forgotten")
@@ -202,13 +223,7 @@ def main(argv=None) -> int:
         if a.cmd == "generalise":
             paths.state.mkdir(parents=True, exist_ok=True)
             # The seed's SSH keys this build VM was given leave with it (only those; the image's own users stay).
-            added = read_json(paths.state / "ssh-keys-added.json") or {}
-            if added.get("keys"):
-                ak = paths.root / "home" / str(added.get("user")) / ".ssh/authorized_keys"
-                if ak.is_file():
-                    keep = [ln for ln in ak.read_text(encoding="utf-8").splitlines(keepends=True)
-                            if ln.strip() not in set(added["keys"])]
-                    ak.write_text("".join(keep), encoding="utf-8")
+            _remove_seed_ssh_keys(paths)
             for f in (paths.device_key, paths.kem_key, paths.instance, paths.pending, paths.seed_copy,
                       paths.state / "grant.json", paths.state / "consent", paths.state / "data-volume.json",
                       paths.state / "machine-salt", paths.state / "sent-nonces.json",

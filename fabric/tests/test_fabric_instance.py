@@ -71,10 +71,17 @@ class Root:
         os.environ["FABRIC_INSTANCE_SEED_DIRS"] = str(self.media)
 
     def put_seed(self, seed: dict, where="media") -> Path:
+        if seed.get("mode") == "cloud":
+            self.as_image()
         target = self.paths.etc_seed if where == "etc" else self.media / "fabric-node-seed.json"
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(json.dumps(seed), encoding="utf-8")
         return target
+
+    def as_image(self) -> None:
+        """This disk was one of our generalised images (first boot's identity step records it): a cloud seed is taken."""
+        self.paths.state.mkdir(parents=True, exist_ok=True)
+        (self.paths.state / "origin.json").write_text('{"image": true}')
 
     def close(self):
         os.environ.pop("FABRIC_INSTANCE_SEED_DIRS", None)
@@ -586,6 +593,7 @@ class MetadataSeedTest(unittest.TestCase):
         import http.server
         import threading
         r = Root()
+        r.as_image()  # a VM made from the image: the metadata route serves cloud VMs
         try:
             with FakeDoor() as door:
                 seed = seed_for(door, "cloud", secret=new_secret())
@@ -1791,7 +1799,7 @@ class EighthRoundTest(unittest.TestCase):
             self.cli("pair", "--seed", str(seed_file), "--max-wait", "0")
             door.confirm(json.loads(self.cli("status", "--json").stdout)["pairing"]["userCode"])
             p = self.cli("pair", "--seed", str(seed_file), "--max-wait", "0", stdin="")
-            self.assertIn("keeps waiting", p.stdout)
+            self.assertIn("nothing was refused", p.stdout)
             self.assertEqual([r.get("acks", 0) for r in door.requests.values()], [0], "nothing was refused")
             self.assertIsNotNone(read_json(self.r.paths.pending))
 
@@ -1876,4 +1884,125 @@ class EighthRoundTest(unittest.TestCase):
         with mock.patch.object(fbm.pwd, "getpwnam", return_value=None):
             f.step_ssh()
         self.assertFalse((self.r.root / "home/fabric/.ssh/authorized_keys").exists())
+
+
+class NinthRoundTest(unittest.TestCase):
+    """Independent review round 9 at 438a0b2d."""
+
+    def setUp(self):
+        self.r = Root()
+
+    def tearDown(self):
+        self.r.close()
+
+    def cli(self, *args, stdin=None, env_extra=None):
+        env = dict(os.environ, FABRIC_INSTANCE_SEED_DIRS=str(self.r.media), **(env_extra or {}))
+        return subprocess.run([str(LAYER / "bin/fabric-instance"), "--root", str(self.r.root), *args],
+                              capture_output=True, text=True, env=env, timeout=120, input=stdin)
+
+    def test_pair_takes_the_consent_given_with_the_consent_command(self):
+        with FakeDoor() as door:
+            seed_file = self.r.root / "seed.json"
+            seed_file.write_text(json.dumps(seed_for(door)))
+            self.cli("pair", "--seed", str(seed_file), "--max-wait", "0")
+            door.confirm(json.loads(self.cli("status", "--json").stdout)["pairing"]["userCode"])
+            p = self.cli("pair", "--seed", str(seed_file), "--max-wait", "0", stdin="")
+            self.assertEqual(p.returncode, 75, p.stdout)  # waiting for the person, not a failure
+            self.assertEqual(self.cli("consent", "--account", "psp_fixture0001").returncode, 0)
+            p = self.cli("pair", "--seed", str(seed_file), "--max-wait", "0", stdin="")
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertNotIn("Accept?", p.stdout)
+            self.assertTrue(read_json(self.r.paths.instance))
+
+    def test_the_code_file_is_never_readable_by_others_even_for_a_moment(self):
+        from fabric_instance import pairing
+        seen = []
+        real = os.replace
+
+        def spy(src, dst):
+            seen.append((Path(dst).name, stat.S_IMODE(os.stat(src).st_mode)))
+            return real(src, dst)
+        old = os.umask(0o022)
+        try:
+            pairing.os.replace = spy
+            pairing.show_code(self.r.paths, {"mode": "local", "userCode": "ABCD-EFGH", "fingerprint": "f",
+                                             "confirmAt": "https://door.example"})
+        finally:
+            pairing.os.replace = real
+            os.umask(old)
+        self.assertEqual(sorted(seen), [("fabric-instance.issue", 0o600), ("pairing.txt", 0o600)])
+        self.assertEqual(stat.S_IMODE(self.r.paths.run_dir.stat().st_mode), 0o700)
+
+    def test_the_seed_schema_takes_every_field_the_layer_takes(self):
+        schema = json.loads((LAYER / "schemas/fabric-node-seed-instance.schema.json").read_text())
+        self.assertIn("dataVolume", schema["properties"])
+        with FakeDoor() as door:
+            seed = seed_for(door, dataVolume={"device": "/dev/vdb", "sizeGb": 8})
+            self.assertEqual(validate_seed(seed), [])
+            self.assertEqual(sorted(set(seed) - set(schema["properties"])), [])
+
+    def test_a_persons_machine_refuses_a_cloud_seed_from_a_drive(self):
+        with FakeDoor() as door:
+            seed = seed_for(door, "cloud", secret=new_secret())
+            (self.r.media / "fabric-node-seed.json").write_text(json.dumps(seed))  # no image origin here
+            out = fb(self.r).run()
+            self.assertEqual((out["at_step"], out["code"]), ("seed", "cloud_seed_refused"))
+            self.assertEqual(door.requests, {})
+            self.assertFalse(self.r.paths.seed_copy.exists())
+
+    def test_a_generalised_image_records_its_origin(self):
+        self.r.paths.state.mkdir(parents=True, exist_ok=True)
+        (self.r.root / "etc").mkdir(exist_ok=True)
+        (self.r.root / "etc/machine-id").write_text("")
+        self.r.paths.generic_marker.parent.mkdir(parents=True, exist_ok=True)
+        self.r.paths.generic_marker.write_text("generic\n")
+        fb(self.r).run()
+        self.assertTrue(read_json(self.r.paths.state / "origin.json")["image"])
+
+    def test_a_local_machine_changes_nothing_for_the_seed_before_consent(self):
+        with FakeDoor() as door:
+            self.r.put_seed(seed_for(door))
+            runner = DryRunner(present={"omarchy-install-ai-cli"})
+            out = fb(self.r, runner=runner).run()
+            self.assertEqual(out["at_step"], "pair")
+            self.assertNotIn("ssh", out["steps"])
+            self.assertNotIn("agents", out["steps"])
+            self.assertFalse((self.r.root / "home/fabric/.ssh/authorized_keys").exists())
+            self.assertFalse([c for c in runner.calls if c[:1] == ["pacman"]])
+            door.confirm(read_json(self.r.paths.pending)["userCode"])
+            self.assertEqual(fb(self.r, runner=runner, consent=lambda g: True).run()["state"], "done")
+            self.assertTrue((self.r.root / "home/fabric/.ssh/authorized_keys").exists())
+
+    def test_the_instance_user_is_the_person_who_ran_sudo(self):
+        text = (LAYER / "bin/fabric-instance").read_text()
+        self.assertIn('FABRIC_INSTANCE_USER="${FABRIC_INSTANCE_USER:-${SUDO_USER:-fabric}}"', text)
+
+    def test_reset_takes_back_the_old_seeds_keys_and_steps(self):
+        with FakeDoor() as door:
+            self.r.put_seed(seed_for(door))
+            fb(self.r).run()
+            from fabric_instance.core import write_json
+            ak = self.r.root / "home/fabric/.ssh/authorized_keys"
+            ak.parent.mkdir(parents=True)
+            ak.write_text("ssh-ed25519 AAAAown mine\nssh-ed25519 AAAAseed old\n")
+            write_json(self.r.paths.state / "ssh-keys-added.json", {"user": "fabric", "keys": ["ssh-ed25519 AAAAseed old"]})
+            for st in ("ssh", "agents", "hostname"):
+                (self.r.paths.steps / st).write_text("x")
+            self.assertEqual(self.cli("reset").returncode, 0)
+            self.assertEqual(ak.read_text(), "ssh-ed25519 AAAAown mine\n")
+            for st in ("ssh", "agents", "hostname", "seed", "pair"):
+                self.assertFalse((self.r.paths.steps / st).exists(), st)
+
+    def test_console_text_carries_no_backslash_escapes(self):
+        from fabric_instance import pairing
+        pairing.show_code(self.r.paths, {"mode": "local", "userCode": "ABCD-EFGH", "fingerprint": "f",
+                                         "confirmAt": "https://door.example", "offer": {
+                                             "owner": "psp_abcdefgh", "subject": "personal", "role": "owner",
+                                             "estate": "x\\e[2J\\e[1;1H", "instance": "vm"}})
+        self.assertNotIn("\\", self.r.paths.issue.read_text())
+        self.assertIn("\\", (self.r.paths.run_dir / "pairing.txt").read_text())
+
+    def test_the_data_volume_device_refuses_a_trailing_newline(self):
+        with FakeDoor() as door:
+            self.assertTrue(validate_seed(seed_for(door, dataVolume={"device": "/dev/vdb\n"})))
 

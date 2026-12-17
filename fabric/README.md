@@ -83,8 +83,15 @@ later, the account (owner id, subject, estate, role) are shown by `sudo fabric-i
 `/run/fabric-instance/pairing.txt` (root only) and on text consoles (`/etc/issue.d`, redrawn with `agetty --reload`;
 Omarchy's graphical greeter does not read it), and `fabric-instance pair` prints them in its terminal as soon as they
 are known, also when it resumes a waiting request. Both files are root-only, so another local user or an agent cannot
-read the code and race the person to the website. With no answer at `pair`'s prompt (closed input) the machine keeps
-waiting; it never refuses for the person. `consent` shows the account and asks
+read the code and race the person to the website. With no answer at `pair`'s prompt (closed input) nothing is
+refused: the person accepts with `sudo fabric-instance consent --account <id>` and runs `pair` again (or the
+first-boot unit, where it is enabled, finishes by itself).
+
+A person's own machine changes nothing for the seed before they consent: its SSH keys, sshd and the agents come after
+the pairing (on a cloud VM before it, so the order's VM is ready when it is confirmed), the instance user is the person
+who ran `sudo`, and the machine keeps its own hostname. A cloud seed, which binds with nobody asked, is taken only by a
+VM made from the Fabric image (`generalise` leaves the mark first boot records); a person's machine refuses one from a
+drive or a metadata answer. `consent` shows the account and asks
 on a terminal; without one it needs `--account` with the id the machine names. That consent holds for that one grant: it goes with its request when the request ends, so it never accepts a later code or an
 account the person did not see. The unit never refuses for them.
 

@@ -3,11 +3,12 @@
 # Runs the layer's Python package in isolated mode (-I) so no file in the working folder can shadow it.
 # The package beside this script wins (a checkout runs its own code, never an older installed copy); the installed
 # /usr/bin/fabric-instance has none beside it and uses /usr/lib/fabric-instance.
+# The instance user: FABRIC_INSTANCE_USER (the image's unit drop-in), else the person who ran sudo, else `fabric`.
 lib="$(cd "$(dirname "${BASH_SOURCE[0]}")/../lib" 2>/dev/null && pwd)"
 if [[ ! -d $lib/fabric_instance ]]; then
   lib=/usr/lib/fabric-instance
 fi
 exec /usr/bin/env -i PATH="/usr/local/sbin:/usr/local/bin:/usr/bin:/usr/sbin:/bin:/sbin" \
   FABRIC_INSTANCE_ROOT="${FABRIC_INSTANCE_ROOT:-}" FABRIC_INSTANCE_SEED_DIRS="${FABRIC_INSTANCE_SEED_DIRS:-}" \
-  FABRIC_INSTANCE_USER="${FABRIC_INSTANCE_USER:-fabric}" \
+  FABRIC_INSTANCE_USER="${FABRIC_INSTANCE_USER:-${SUDO_USER:-fabric}}" \
   python3 -I -c 'import sys; sys.path.insert(0, sys.argv.pop(1)); from fabric_instance.cli import main; sys.exit(main())' "$lib" "$@"

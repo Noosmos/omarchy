@@ -212,13 +212,26 @@ def show_code(paths: Paths, pending: dict, announce: Optional[Callable[[str], No
                 f"(device {pending['fingerprint']}); `sudo fabric-instance status` then names the account to accept\n")
     if announce is not None:
         announce(text.rstrip("\n"))
-    for path in (paths.issue, paths.run_dir / "pairing.txt"):
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8")
-        # root only: getty (root) shows it on the console, `sudo fabric-instance status` and `pair` (root) print it;
-        # another local user or an agent cannot read the code and race the person to the website
-        os.chmod(path, 0o600)
+    paths.run_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(paths.run_dir, 0o700)
+    # agetty expands backslash escapes in /etc/issue.d: the console copy carries none
+    for path, body in ((paths.issue, text.replace("\\", "")), (paths.run_dir / "pairing.txt", text)):
+        # root only from the first byte (made 0600 under a temporary name, then renamed): getty (root) shows it on
+        # the console, `sudo fabric-instance status` and `pair` (root) print it; another local user or an agent
+        # cannot read the code and race the person to the website
+        _write_private(path, body)
     _reload_consoles(paths)
+
+
+def _write_private(path, body: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    if tmp.exists():
+        tmp.unlink()
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(body)
+    os.replace(tmp, path)
 
 
 def _reload_consoles(paths: Paths) -> None:

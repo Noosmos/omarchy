@@ -446,7 +446,7 @@ def validate_seed(seed: Any, now: Optional[_dt.datetime] = None) -> list:
             p.append("dataVolume is an object with device and/or sizeGb")
         else:
             dev = dv.get("device")
-            if dev is not None and not (isinstance(dev, str) and re.match(r"^/dev/[a-z][a-z0-9/_-]{1,62}$", dev)):
+            if dev is not None and not (isinstance(dev, str) and re.match(r"^/dev/[a-z][a-z0-9/_-]{1,62}\Z", dev)):
                 p.append("dataVolume.device must be a block device path under /dev")
             size = dv.get("sizeGb", 8)
             if not (isinstance(size, int) and not isinstance(size, bool) and 1 <= size <= 4096):

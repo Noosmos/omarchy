@@ -29,6 +29,13 @@ from .door import NO_REDIRECT, Door
 
 # hostname before request: the door shows the request's hostname next to the code, so it is the seed's, not the image's
 STEPS = ("identity", "seed", "hostname", "request", "datavolume", "ssh", "agents", "pair", "beacon", "done")
+# A person's own machine changes nothing for the seed (SSH keys, sshd, firewall, agents) before they consented
+LOCAL_STEPS = ("identity", "seed", "hostname", "request", "datavolume", "pair", "ssh", "agents", "beacon", "done")
+ORIGIN = "origin.json"  # in the state folder: {"image": true} when this disk was a generalised image
+
+
+def steps_for(seed: Optional[dict]) -> tuple:
+    return LOCAL_STEPS if (seed or {}).get("mode") == "local" else STEPS
 REQUEST_RETRY_S = (5, 10, 20, 30, 30, 30)  # the early cloud request: about two minutes of retries
 SSHD_DROPIN = "etc/ssh/sshd_config.d/05-fabric-instance.conf"
 SSHD_HARDENING = ("# Fabric instance: SSH by key only (written by fabric-instance first boot)\n"
@@ -173,12 +180,20 @@ class Firstboot:
             problems = validate_seed(doc, self.now())
             if problems:
                 raise LayerError("seed_invalid", "; ".join(problems))
+            self._refuse_cloud_seed_on_own_machine(doc)
             write_json(self.paths.seed_copy, doc)
             return
         seed = load_seed(src, self.now())
+        self._refuse_cloud_seed_on_own_machine(seed)
         write_json(self.paths.seed_copy, seed)
         if src == self.paths.etc_seed:
             src.unlink()  # cloud-init's copy: the provisioning secret must not stay outside the 0700 state folder
+
+    def _refuse_cloud_seed_on_own_machine(self, seed: dict) -> None:
+        """A cloud seed binds with nobody asked, so only a VM made from our image takes one; a person's own machine
+        (no image origin) takes a local seed, which needs their code and consent, from a drive or a metadata answer."""
+        if seed.get("mode") == "cloud" and not (read_json(self.paths.state / ORIGIN) or {}).get("image"):
+            raise LayerError("cloud_seed_refused", "a cloud seed is taken only by a VM made from the Fabric image")
 
     def step_identity(self) -> None:
         """Runs first, before any seed is read: a clone of a generic image never keeps the build VM's identity, even
@@ -187,6 +202,8 @@ class Firstboot:
         self.key()
         if not self.paths.generic_marker.exists():
             return
+        # Kept before the marker goes: a cloud seed is taken only by a disk that was one of our images
+        write_json(self.paths.state / ORIGIN, {"image": True, "at": iso(self.now())})
         build_mid = self.paths.generic_marker.read_text(encoding="utf-8").strip().partition(" ")[2]
         mid = self.paths.root / "etc/machine-id"
         current = mid.read_text(encoding="utf-8").strip() if mid.exists() else ""
@@ -329,6 +346,8 @@ class Firstboot:
             dropin.write_text(SSHD_HARDENING, encoding="utf-8")
         os.chmod(dropin, 0o644)
         if self.live() and self.runner.which("sshd"):
+            if self.runner.which("ssh-keygen"):  # sshd -T needs host keys; this makes only the missing ones
+                self.runner.run(["ssh-keygen", "-A"], check=False)
             effective = self.runner.output(["sshd", "-T"]).lower()
             if not all(line in effective.splitlines() for line in SSHD_EXPECT):
                 self.log("ssh", "skipped", "keys-only-unverified")  # no keys added, sshd left as it was
@@ -512,7 +531,11 @@ class Firstboot:
             if self.seed:
                 pairing._abandon(self.paths, self.seed, "state_corrupt")
             self.log("pair", "reset", "state_corrupt")
-        for step in STEPS:
+        order = steps_for(self.seed)
+        i = 0
+        while i < len(order):
+            step = order[i]
+            i += 1
             if self.done(step):
                 results[step] = "done"
                 continue
@@ -520,6 +543,7 @@ class Firstboot:
                 getattr(self, "step_" + step)()
                 if step == "seed":
                     self.seed = read_json(self.paths.seed_copy)
+                    order = steps_for(self.seed)  # the seed's mode decides the order of the rest
             except LayerError as exc:
                 self.log(step, "failed", exc.code)
                 results[step] = "failed:" + exc.code
