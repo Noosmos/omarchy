@@ -71,11 +71,15 @@ def _rotate_keys(paths: Paths, seed: dict) -> None:
             f.unlink()
 
 
-# A cloud VM may ask again only after a lost request or an unreachable door. Any other refusal is final for its order
-# (the door failed, contested, expired or refused the cloud): it is recorded and the provisioning secret is never sent
-# again; the platform makes a replacement cloud with a new seed.
-CLOUD_RETRYABLE = {"pairing_lost", "door_unreachable", "conflict", "http_429", "slow_down"}
+# Refusals that end a cloud order for good (the door refused the secret, the cloud is gone, contested or answered for
+# another address, or the pairing was denied or expired): recorded, and the provisioning secret is never sent again;
+# the platform makes a replacement cloud with a new seed. Anything else (an unreachable or failing door, a lost
+# request, a code collision) is retried with the secret kept.
+CLOUD_FINAL = {"unauthorised", "gone", "forbidden", "replay", "claim_contested", "pairing_denied", "pairing_expired",
+               "grant_expired", "ack_gone", "ack_expired"}
 CLOUD_FAILED = "pairing-failed.json"
+# After an ack is recorded the door may already hold it: only an explicit answer that the grant is gone starts over.
+ACK_FINAL = {"gone", "expired", "http_410"}
 
 
 def _abandon(paths: Paths, seed: dict, code: str = "") -> None:
@@ -84,7 +88,7 @@ def _abandon(paths: Paths, seed: dict, code: str = "") -> None:
             f.unlink()
     clear_code(paths)
     _rotate_keys(paths, seed)
-    if seed["mode"] == "cloud" and code not in CLOUD_RETRYABLE:
+    if seed["mode"] == "cloud" and code in CLOUD_FINAL:
         write_json(paths.state / CLOUD_FAILED, {"code": code or "refused", "at": iso(utcnow())})
         drop_secret(paths)
 
@@ -245,8 +249,8 @@ def _acknowledge(paths: Paths, seed: dict, door: Door, key: DeviceKey, pending: 
                                                  "grantId": a["grantId"], "localInstanceId": a["localInstanceId"],
                                                  "accepted": a["accepted"], "at": iso(now())}))
     except LayerError as exc:
-        if exc.code != "door_unreachable":  # the door refused the ack for good (expired, gone): start over
-            _abandon(paths, seed, "ack_" + exc.code)
+        if exc.code in ACK_FINAL:  # the door says the grant is gone or expired: start over
+            _abandon(paths, seed, "ack_" + exc.code.replace("http_410", "gone"))
         raise
     if not a["accepted"]:
         _abandon(paths, seed, "consent_refused")

@@ -35,6 +35,6 @@ How an Omarchy image becomes a ready Fabric instance, from the build to updates.
 
 | Host | Can build | Note |
 | --- | --- | --- |
-| Linux x86_64 with KVM | the x86_64 image | the primary route; upstream's harness needs QEMU and KVM |
-| Linux aarch64 with KVM | the aarch64 image | same harness (`omarchy-iso` builds and boots aarch64) |
+| Linux x86_64 with KVM (Arch's `edk2-ovmf`) | the x86_64 image | the only route today; upstream's harness drives `qemu-system-x86_64` with Arch's x64 OVMF paths |
+| Linux aarch64 with KVM | not yet | `omarchy-iso` builds aarch64 ISOs, but its test harness boots x86_64 only; `build-cloud-image.sh` refuses `--arch aarch64` until it does |
 | Apple silicon Mac | no image build | Apple Virtualization runs aarch64 Linux guests (Tart, Lima), but upstream's harness drives QEMU only. It does run the end-to-end test: the 4.6.1 aarch64 ISO installs unattended from a `cidata` drive, the layer goes in, a generalised clone boots, pairs and beats (no vTPM there, so the data volume is deferred) |

@@ -34,6 +34,12 @@ class DryRunner(Runner):
         super().__init__(dry=True)
         self.present = set(present)
 
+    def output(self, argv):
+        self.calls.append(list(argv))
+        if argv[-2:-1] == ["--package"]:  # what omarchy-install-ai-cli --package answers
+            return {"claude": "claude-code", "codex": "openai-codex"}.get(argv[-1], "") + "\n"
+        return ""
+
     def which(self, name):
         return f"/usr/bin/{name}" if name in self.present else None
 
@@ -226,8 +232,9 @@ class PairingFlowTest(unittest.TestCase):
             seed = seed_for(door, "cloud", secret=new_secret())
             seed["pairing"]["provisioningSecret"] = new_secret()
             self.r.put_seed(seed)
-            out = fb(self.r).run()
-            self.assertEqual((out["at_step"], out["code"]), ("pair", "unauthorised"))
+            out = fb(self.r).run()  # refused at the early request; the pair step then reads the recorded refusal
+            self.assertEqual((out["at_step"], out["code"]), ("pair", "cloud_claim_failed"))
+            self.assertEqual(read_json(self.r.paths.state / "pairing-failed.json")["code"], "unauthorised")
 
     def test_grant_signed_by_another_key_is_refused(self):
         with FakeDoor() as door:
@@ -284,8 +291,11 @@ class PairingFlowTest(unittest.TestCase):
             self.r.put_seed(seed)
             runner = DryRunner(present={"omarchy-install-ai-cli"})
             fb(self.r, runner=runner).run()
-            self.assertIn(["/usr/bin/omarchy-install-ai-cli", "claude"], runner.calls)
-            self.assertIn(["/usr/bin/omarchy-install-ai-cli", "codex"], runner.calls)
+            # the package as root, named by Omarchy's own installer; never Omarchy's per-user scripts as root
+            self.assertIn(["/usr/bin/omarchy-install-ai-cli", "--package", "claude"], runner.calls)
+            self.assertIn(["pacman", "-S", "--noconfirm", "--needed", "--", "claude-code"], runner.calls)
+            self.assertIn(["pacman", "-S", "--noconfirm", "--needed", "--", "openai-codex"], runner.calls)
+            self.assertFalse([c for c in runner.calls if c[0] == "/usr/bin/omarchy-install-ai-cli" and len(c) == 2])
             ak = self.r.root / "home/fabric/.ssh/authorized_keys"
             self.assertEqual(stat.S_IMODE(ak.stat().st_mode), 0o600)
 
@@ -403,6 +413,8 @@ class BuildScriptsTest(unittest.TestCase):
             self.assertEqual(p.returncode, 3, p.stderr)
             self.assertIn("cannot build", p.stderr)
         self.assertEqual(subprocess.run(["bash", script, "--arch", "sparc"], capture_output=True).returncode, 2)
+        p = subprocess.run(["bash", script, "--plan", "--arch", "aarch64"], capture_output=True, text=True)
+        self.assertIn("boots x86_64 only", p.stdout)  # the harness's limit is named, never a late failure inside it
 
     def test_seed_drive(self):
         import shutil
@@ -955,7 +967,7 @@ class SecondReviewTest(unittest.TestCase):
             seed = seed_for(door, "cloud", secret=new_secret())
             seed["pairing"]["provisioningSecret"] = new_secret()  # not the order's secret
             self.r.put_seed(seed)
-            self.assertEqual(fb(self.r).run()["code"], "unauthorised")
+            self.assertEqual(fb(self.r).run()["code"], "cloud_claim_failed")
             self.assertNotIn("provisioningSecret", read_json(self.r.paths.seed_copy)["pairing"])
             calls = len(door.calls) + len(door.requests)
             out = fb(self.r).run()
@@ -1006,3 +1018,60 @@ class SecondReviewTest(unittest.TestCase):
                             capture_output=True, text=True).returncode
         self.assertEqual(rc, 0)
         self.assertFalse(self.r.paths.etc_seed.exists())
+
+
+class ThirdReviewTest(unittest.TestCase):
+    """A failing or busy door never ends a claim; a cloud VM asks before the slow steps; agents set up per user."""
+
+    def setUp(self):
+        self.r = Root()
+
+    def tearDown(self):
+        self.r.close()
+
+    def test_a_door_error_keeps_the_claim_and_the_secret(self):
+        from fabric_instance.door import Door
+        for status, body in ((503, b""), (502, b"<html>bad gateway</html>"), (429, b'{"error":{"code":"rate_limited"}}'),
+                             (302, b"")):
+            self.assertEqual(Door._refused(status, {}).code, "door_unreachable", status)
+        with FakeDoor() as door:
+            seed = seed_for(door, "cloud", secret=new_secret())
+            self.r.put_seed(seed)
+            door.fail_next = {"request": 503}
+            out = fb(self.r).run()  # the 503 kept the request from the door: the pair step finds it lost, keeps all
+            self.assertEqual(out["code"], "pairing_lost", out)
+            self.assertIsNone(read_json(self.r.paths.state / "pairing-failed.json"))
+            self.assertIn("provisioningSecret", read_json(self.r.paths.seed_copy)["pairing"])
+            fb(self.r).run()
+            door.confirm_cloud(seed["pairing"]["cloudId"])
+            door.fail_next = {"ack": 502}
+            self.assertEqual(fb(self.r).run()["code"], "door_unreachable")
+            self.assertTrue(read_json(self.r.paths.pending)["ack"], "the recorded ack is kept for the retry")
+            self.assertEqual(fb(self.r).run()["state"], "done")
+
+    def test_a_cloud_vm_asks_before_installing_agents(self):
+        with FakeDoor() as door:
+            seed = seed_for(door, "cloud", secret=new_secret())
+            self.r.put_seed(seed)
+            seen = []
+
+            class Watch(DryRunner):
+                def output(self, argv):
+                    seen.append(len(door.requests))  # requests the door had when the first agent was looked up
+                    return super().output(argv)
+
+            fb(self.r, runner=Watch(present={"omarchy-install-ai-cli"})).run()
+            self.assertEqual(seen[0], 1)
+
+    def test_a_second_pair_with_another_seed_is_refused_plainly(self):
+        with FakeDoor() as door:
+            self.r.put_seed(seed_for(door))
+            fb(self.r).run()
+            other = self.r.root / "other-seed.json"
+            other.write_text(json.dumps(seed_for(door, hostname="another-name")))
+            p = subprocess.run([str(LAYER / "bin/fabric-instance"), "--root", str(self.r.root), "pair", "--seed",
+                                str(other), "--max-wait", "0"], capture_output=True, text=True,
+                               env=dict(os.environ, FABRIC_INSTANCE_SEED_DIRS=str(self.r.media)))
+            self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
+            self.assertIn("generalise", p.stderr)
+            self.assertFalse(self.r.paths.etc_seed.exists())

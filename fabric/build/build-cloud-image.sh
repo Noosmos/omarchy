@@ -46,6 +46,9 @@ host_problems() {
   command -v "qemu-system-$arch" >/dev/null || p+=("no qemu-system-$arch")
   command -v qemu-img >/dev/null || p+=("no qemu-img")
   command -v ssh >/dev/null || p+=("no ssh")
+  # Upstream's harness drives qemu-system-x86_64 with Arch's x64 OVMF only (omarchy-iso-test OVMF_CODE, OVMF_VARS).
+  [[ $arch == "x86_64" ]] || p+=("--arch $arch: upstream's harness boots x86_64 only today; the aarch64 image waits for its aarch64 support")
+  [[ -f /usr/share/edk2/x64/OVMF_CODE.4m.fd && -f /usr/share/edk2/x64/OVMF_VARS.4m.fd ]] || p+=("no /usr/share/edk2/x64/OVMF_{CODE,VARS}.4m.fd (Arch's edk2-ovmf paths the harness uses)")
   [[ $(uname -m) == "$arch" || ( $(uname -m) == "arm64" && $arch == "aarch64" ) ]] || p+=("host arch $(uname -m) differs from --arch $arch (KVM runs the host's architecture only)")
   printf '%s\n' "${p[@]}"
 }

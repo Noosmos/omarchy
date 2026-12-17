@@ -13,6 +13,7 @@ time, nonce and the body's SHA-256). A refusal comes back as 4xx with {"error": 
 """
 from __future__ import annotations
 
+import http.client
 import json
 import urllib.error
 import urllib.parse
@@ -57,22 +58,33 @@ class Door:
                                      headers=headers)
         try:
             with NO_REDIRECT.open(req, timeout=self.timeout) as resp:
-                return resp.status, json.loads(resp.read().decode("utf-8") or "{}")
+                status, payload = resp.status, json.loads(resp.read().decode("utf-8") or "{}")
         except urllib.error.HTTPError as exc:
             try:
                 payload = json.loads(exc.read().decode("utf-8") or "{}")
-            except ValueError:
+            except (ValueError, OSError, http.client.HTTPException):
                 payload = {}
             finally:
                 exc.close()
-            return exc.code, payload
-        except (urllib.error.URLError, OSError, ValueError) as exc:
+            status = exc.code
+        except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as exc:
+            # no answer, a cut-off answer or one that is not JSON: the door may yet have acted, so nothing is final
             raise LayerError("door_unreachable", type(exc).__name__)
+        if not isinstance(payload, dict):
+            raise LayerError("door_unreachable", "the answer is not a JSON object")
+        return status, payload
 
     @staticmethod
     def _refused(status: int, payload: dict) -> LayerError:
-        err = payload.get("error") or {}
-        return LayerError(str(err.get("code") or f"http_{status}"), str(err.get("message") or "refused"))
+        """A refusal with the door's own code. A server error, a timeout, a rate limit or a redirect (never followed)
+        is not the door's decision: it is `door_unreachable`, which every caller retries without giving anything up."""
+        if status >= 500 or status in (408, 429) or 300 <= status < 400:
+            return LayerError("door_unreachable", f"http {status}")
+        err = payload.get("error") if isinstance(payload.get("error"), dict) else {}
+        code, message = str(err.get("code") or f"http_{status}"), str(err.get("message") or "refused")
+        if message.startswith("claim_contested"):  # the door names a contested cloud in its 409 message
+            code = "claim_contested"
+        return LayerError(code, message)
 
     def request(self, msg: dict, provision_secret: Optional[str] = None) -> dict:
         extra = {"Authorization": "Provision " + provision_secret} if provision_secret else None

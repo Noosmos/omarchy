@@ -25,7 +25,7 @@ from .core import (DeviceKey, LayerError, Paths, _secret_file, append_jsonl, iso
                    utcnow, validate_seed, write_json)
 from .door import NO_REDIRECT, Door
 
-STEPS = ("identity", "seed", "datavolume", "hostname", "ssh", "agents", "pair", "beacon", "done")
+STEPS = ("identity", "seed", "request", "datavolume", "hostname", "ssh", "agents", "pair", "beacon", "done")
 
 
 METADATA_URLS_FILE = "usr/share/fabric-instance/metadata-urls"
@@ -65,6 +65,14 @@ class Runner:
 
     def which(self, name: str) -> Optional[str]:
         return shutil.which(name)
+
+    def output(self, argv: list) -> str:
+        """A command's standard output (empty on failure); for short answers such as a package name."""
+        self.calls.append(list(argv))
+        if self.dry:
+            return ""
+        r = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        return r.stdout if r.returncode == 0 else ""
 
     def run(self, argv: list, check: bool = True) -> int:
         self.calls.append(list(argv))
@@ -307,9 +315,51 @@ class Firstboot:
         if not tool:
             self.log("agents", "skipped", "omarchy-install-ai-cli absent")
             return
-        failed = [a for a in agents if self.runner.run([tool, a], check=False) != 0]
+        # The package goes in as root; the per-user parts (the account dispatcher, the launcher, the shared agent
+        # instructions link) are Omarchy's per-user scripts and run as the instance user in that user's home.
+        user = os.environ.get("FABRIC_INSTANCE_USER", "fabric")
+        home = f"/home/{user}"
+        try:
+            pwd.getpwnam(user)
+            has_user = str(self.paths.root) == "/"
+        except KeyError:
+            has_user = False
+        omarchy_path = next((p for p in ("/usr/share/omarchy", f"{home}/.local/share/omarchy")
+                             if os.path.isdir(p)), "/usr/share/omarchy")
+        as_user = ["runuser", "-u", user, "--", "env", f"HOME={home}", f"USER={user}", f"OMARCHY_PATH={omarchy_path}",
+                   "PATH=/usr/local/bin:/usr/bin:/bin"]
+        failed = []
+        for a in agents:
+            package = self.runner.output([tool, "--package", a]).strip()
+            if not package or self.runner.run(["pacman", "-S", "--noconfirm", "--needed", "--", package],
+                                              check=False) != 0:
+                failed.append(a)
+                continue
+            if has_user:
+                for cmd in (["omarchy-agent-account-dispatch", a], ["omarchy-agent-launcher", a],
+                            ["omarchy-agent-instructions", a]):
+                    if self.runner.which(cmd[0]):
+                        self.runner.run(as_user + cmd, check=False)
         if failed:
             self.log("agents", "partial", "failed: " + ",".join(failed))
+        if not has_user:
+            self.log("agents", "partial", "per-user setup skipped: no such user")
+
+    def _start_pairing(self) -> None:
+        digest_file = self.paths.root / "usr/share/fabric-instance/image-manifest.digest"
+        digest = digest_file.read_text(encoding="utf-8").strip() if digest_file.is_file() else None
+        pairing.start(self.paths, self.seed, self.door(), self.key(), now=self.now(), image_digest=digest or None)
+
+    def step_request(self) -> None:
+        """A cloud VM sends its pairing request before the slow steps: the door accepts a cloud request only within 30
+        minutes of the VM going active, and a miss is final. Best effort: the pair step sends it if this could not."""
+        if self.seed.get("mode") != "cloud" or read_json(self.paths.instance) or read_json(self.paths.pending) \
+                or read_json(self.paths.state / pairing.CLOUD_FAILED):
+            return
+        try:
+            self._start_pairing()
+        except LayerError as exc:
+            self.log("request", "deferred", exc.code)
 
     def step_pair(self) -> None:
         if read_json(self.paths.instance):
@@ -320,9 +370,7 @@ class Firstboot:
             raise LayerError("cloud_claim_failed", str(failed.get("code") or "refused"))
         key = self.key()
         if not read_json(self.paths.pending):
-            digest_file = self.paths.root / "usr/share/fabric-instance/image-manifest.digest"
-            digest = digest_file.read_text(encoding="utf-8").strip() if digest_file.is_file() else None
-            pairing.start(self.paths, self.seed, self.door(), key, now=self.now(), image_digest=digest or None)
+            self._start_pairing()
         kw = {"max_wait_s": self.max_wait_s, "now": self.now}
         if self.sleep is not None:
             kw["sleep"] = self.sleep

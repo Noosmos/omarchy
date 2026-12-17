@@ -74,7 +74,13 @@ def main(argv=None) -> int:
             return EX_TEMPFAIL if out.get("code") in ("pairing_timeout", "door_unreachable") else 1
         if a.cmd == "pair":
             doc = load_seed(a.seed)
-            write_json(paths.etc_seed, doc)
+            if (paths.steps / "seed").exists():
+                if read_json(paths.seed_copy) != doc and not read_json(paths.instance):
+                    print("pair: this machine already read another seed; run `fabric-instance generalise` to start "
+                          "over with this one", file=sys.stderr)
+                    return 1
+            else:
+                write_json(paths.etc_seed, doc)
 
             def ask(grant: dict) -> bool:
                 acc = grant.get("account") or {}
@@ -87,9 +93,8 @@ def main(argv=None) -> int:
                     return False
 
             fb = Firstboot(paths, max_wait_s=a.max_wait, consent=ask)
-            p = read_json(paths.pending)
             out = fb.run()
-            p = read_json(paths.pending) or p
+            p = read_json(paths.pending)  # only a live pairing: an expired one's code is never shown
             if out["state"] != "done" and p:
                 print(f"Enter code {p['userCode']} at {p['confirmAt']} (device {p['fingerprint']}), then run again.")
             print(json.dumps(out, sort_keys=True))

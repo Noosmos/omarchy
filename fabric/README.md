@@ -28,7 +28,7 @@ Every Fabric file lives under `fabric/`, so upstream Omarchy merges into this fo
 
 | Path | What it is |
 | --- | --- |
-| `lib/fabric_instance/` | the layer (Python standard library only): seed checks, the device keys (Ed25519 per RFC 8032 and X25519 per RFC 7748, pure Python), the pairing client, the signed beacon, the resumable first boot (seed, identity, encrypted data volume, hostname, SSH, agents, pairing, beacon) |
+| `lib/fabric_instance/` | the layer (Python standard library only): seed checks, the device keys (Ed25519 per RFC 8032 and X25519 per RFC 7748, pure Python), the pairing client, the signed beacon, the resumable first boot (identity, seed, an early pairing request for a cloud VM, encrypted data volume, hostname, SSH, agents installed by Omarchy and set up as the instance user, pairing, beacon) |
 | `bin/fabric-instance` | the command: `seed-check`, `pair`, `firstboot`, `beacon`, `status`, `generalise` |
 | `system/` | `fabric-instance-cidata.service` (mounts a seed drive read-only), `fabric-instance-firstboot.service`, `fabric-instance-beacon.service` and `.timer` |
 | `install/fabric-layer.sh` | installs the layer into `/` or an image build's target root; idempotent |
