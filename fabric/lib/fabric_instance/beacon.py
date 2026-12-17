@@ -8,6 +8,7 @@ from __future__ import annotations
 import re
 
 import datetime as _dt
+import os
 import platform
 import shutil
 import subprocess
@@ -103,6 +104,22 @@ def build(paths: Paths, key: DeviceKey, *, running: Callable[[str], bool] = _run
     return key.sign(body)
 
 
+CADENCE_DROPIN = "etc/systemd/system/fabric-instance-beacon.timer.d/10-cadence.conf"
+
+
+def write_cadence(paths: Paths, seconds: int) -> bool:
+    """The beacon timer's interval as a drop-in. OnUnitActiveSec is a list setting: the empty line clears the unit's
+    own 5 minutes, else the timer would fire at the shorter of the two. Returns True when the file changed."""
+    dropin = paths.root / CADENCE_DROPIN
+    text = f"[Timer]\nOnUnitActiveSec=\nOnUnitActiveSec={int(seconds)}s\n"
+    if dropin.is_file() and dropin.read_text(encoding="utf-8") == text:
+        return False
+    dropin.parent.mkdir(parents=True, exist_ok=True)
+    dropin.write_text(text, encoding="utf-8")
+    os.chmod(dropin, 0o644)
+    return True
+
+
 def send(paths: Paths, key: DeviceKey, door: Optional[Door] = None, **kw) -> dict:
     local = read_json(paths.instance)
     if not local:
@@ -119,8 +136,11 @@ def send(paths: Paths, key: DeviceKey, door: Optional[Door] = None, **kw) -> dic
     elif msg["state"] == "provisioning" and ans.get("accepted"):
         local["state"] = "active"
     cad = ans.get("cadenceSeconds")
+    cadence_changed = False
     if isinstance(cad, int) and CADENCE_MIN <= cad <= CADENCE_MAX:
         local["cadenceSeconds"] = cad
+        if (paths.root / CADENCE_DROPIN).exists():  # the timer is ours: follow the door's cadence
+            cadence_changed = write_cadence(paths, cad)
     write_json(paths.instance, local)
     return {"sent": msg["seq"], "accepted": bool(ans.get("accepted")), "state": local["state"],
-            "cadenceSeconds": local.get("cadenceSeconds")}
+            "cadenceSeconds": local.get("cadenceSeconds"), "cadenceChanged": cadence_changed}

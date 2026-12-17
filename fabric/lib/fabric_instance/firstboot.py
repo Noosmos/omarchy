@@ -7,8 +7,10 @@ is present, so the same layer works on a desktop install, a server edition and a
 from __future__ import annotations
 
 import datetime as _dt
+import hashlib
 import json
 import os
+import pwd
 import re
 import urllib.error
 import urllib.request
@@ -21,13 +23,15 @@ from . import beacon as beacon_mod
 from . import pairing
 from .core import (DeviceKey, LayerError, Paths, _secret_file, append_jsonl, iso, load_seed, locate_seed, read_json,
                    utcnow, validate_seed, write_json)
-from .door import Door
+from .door import NO_REDIRECT, Door
 
-STEPS = ("seed", "identity", "datavolume", "hostname", "ssh", "agents", "pair", "beacon", "done")
+STEPS = ("identity", "seed", "datavolume", "hostname", "ssh", "agents", "pair", "beacon", "done")
 
 
 METADATA_URLS_FILE = "usr/share/fabric-instance/metadata-urls"
-LINK_LOCAL = re.compile(r"^http://(169\.254\.169\.254|\[fd00:ec2::254\]|127\.0\.0\.1(:\d+)?)/")
+LINK_LOCAL = re.compile(r"^http://(169\.254\.169\.254|\[fd00:ec2::254\])/")
+LOOPBACK_TEST = re.compile(r"^http://127\.0\.0\.1(:\d+)?/")  # only with FABRIC_INSTANCE_TEST_METADATA=1 (tests)
+
 
 
 def fetch_metadata_seed(paths: Paths, timeout: float = 5.0) -> Optional[dict]:
@@ -37,11 +41,13 @@ def fetch_metadata_seed(paths: Paths, timeout: float = 5.0) -> Optional[dict]:
     listing = paths.root / METADATA_URLS_FILE
     if not listing.is_file():
         return None
-    for url in [u.strip() for u in listing.read_text(encoding="utf-8").splitlines() if u.strip()]:
-        if not LINK_LOCAL.match(url):
+    for url in [u.strip() for u in listing.read_text(encoding="utf-8").splitlines()
+                if u.strip() and not u.lstrip().startswith("#")]:
+        if not (LINK_LOCAL.match(url) or (LOOPBACK_TEST.match(url)
+                                           and os.environ.get("FABRIC_INSTANCE_TEST_METADATA") == "1")):
             continue
         try:
-            with urllib.request.urlopen(url, timeout=timeout) as resp:
+            with NO_REDIRECT.open(url, timeout=timeout) as resp:
                 doc = json.loads(resp.read(65536).decode("utf-8"))
         except (OSError, ValueError, urllib.error.URLError):
             continue
@@ -126,19 +132,30 @@ class Firstboot:
             src.unlink()  # cloud-init's copy: the provisioning secret must not stay outside the 0700 state folder
 
     def step_identity(self) -> None:
+        """Runs first, before any seed is read: a clone of a generic image never keeps the build VM's identity, even
+        when its seed is missing or bad. `generalise` emptied /etc/machine-id and removed the SSH host keys and left the
+        build's machine-id digest in the marker; systemd and sshd make new ones at boot, and this step makes sure."""
         self.key()
-        if self.paths.generic_marker.exists():
-            # A machine made from a generic image: a fresh machine-id and SSH host keys, never the build VM's.
-            mid = self.paths.root / "etc/machine-id"
-            if mid.exists():
-                mid.write_text("", encoding="utf-8")
+        if not self.paths.generic_marker.exists():
+            return
+        build_mid = self.paths.generic_marker.read_text(encoding="utf-8").strip().partition(" ")[2]
+        mid = self.paths.root / "etc/machine-id"
+        current = mid.read_text(encoding="utf-8").strip() if mid.exists() else ""
+        if not build_mid or not current or current == "uninitialized" \
+                or hashlib.sha256(current.encode()).hexdigest() == build_mid:
+            mid.parent.mkdir(parents=True, exist_ok=True)
+            mid.write_text("", encoding="utf-8")
             if self.runner.which("systemd-machine-id-setup"):
                 self.runner.run(["systemd-machine-id-setup"], check=False)
+        if not build_mid:  # a marker without the build's digest: the build's host keys may still be here
             for key in (self.paths.root / "etc/ssh").glob("ssh_host_*"):
                 key.unlink()
-            if self.runner.which("ssh-keygen"):
-                self.runner.run(["ssh-keygen", "-A"], check=False)
-            self.paths.generic_marker.unlink()
+        if self.runner.which("ssh-keygen"):  # makes only the host keys that are missing
+            self.runner.run(["ssh-keygen", "-A"], check=False)
+        if self.runner.which("systemctl") and str(self.paths.root) == "/":
+            # a running sshd keeps serving the key it loaded; restart it on the new keys
+            self.runner.run(["systemctl", "try-restart", "sshd.service"], check=False)
+        self.paths.generic_marker.unlink()
 
     def step_datavolume(self) -> None:
         """The per-VM encrypted data volume (LUKS2) where instance state, boards, the memory cache and agent work live.
@@ -166,12 +183,14 @@ class Firstboot:
             return
         target = dv.get("device") or "/var/lib/fabric-data.img"
         mount = self.paths.state / "data"
-        keyfile = self.paths.run_dir / "data-volume.key"
+        keyfile = self.paths.run_dir / "private" / "data-volume.key"
         if keyfile.exists():  # a key left by an interrupted run opens nothing: the volume is made again below
             keyfile.unlink()
+        r = self.runner.run
+        # A run killed after `cryptsetup open` leaves the mapping open, and every later format or open would fail.
+        r(["cryptsetup", "close", "fabric-data"], check=False)
         try:
             _secret_file(keyfile, 64)  # 64 random bytes, 0600 in a 0700 folder on tmpfs
-            r = self.runner.run
             if not dv.get("device"):
                 r(["fallocate", "-l", f"{int(dv.get('sizeGb', 8))}G", target])
             r(["cryptsetup", "luksFormat", "--type", "luks2", "--batch-mode", "--key-file", str(keyfile), target])
@@ -179,6 +198,12 @@ class Firstboot:
                "--tpm2-pcrs", "7", target])
             r(["cryptsetup", "open", "--key-file", str(keyfile), target, "fabric-data"])
             r(["mkfs.btrfs", "-q", "-L", "fabric-data", "/dev/mapper/fabric-data"])
+        except LayerError as exc:
+            # The documented fallback holds for every failure, not only a missing TPM2: defer, keep pairing.
+            r(["cryptsetup", "close", "fabric-data"], check=False)
+            write_json(record, {"state": "deferred", "reason": "setup-failed", "at": iso(self.now())})
+            self.log("datavolume", "deferred", "setup-failed:" + exc.code)
+            return
         finally:
             if keyfile.exists():
                 with open(keyfile, "r+b") as fh:
@@ -197,6 +222,11 @@ class Firstboot:
         mount.mkdir(parents=True, exist_ok=True)
         os.chmod(mount, 0o700)
         self.runner.run(["mount", "/var/lib/fabric-instance/data"], check=False)
+        # Encrypted is reported only when the volume is really mounted where the state lives.
+        if self.runner.run(["mountpoint", "-q", "/var/lib/fabric-instance/data"], check=False) != 0:
+            write_json(record, {"state": "deferred", "reason": "not-mounted", "at": iso(self.now())})
+            self.log("datavolume", "deferred", "not-mounted")
+            return
         write_json(record, {"state": "encrypted", "target": target, "unlock": "tpm2", "at": iso(self.now())})
 
     def step_hostname(self) -> None:
@@ -204,6 +234,7 @@ class Firstboot:
         if host:
             (self.paths.root / "etc").mkdir(parents=True, exist_ok=True)
             (self.paths.root / "etc/hostname").write_text(host + "\n", encoding="utf-8")
+            os.chmod(self.paths.root / "etc/hostname", 0o644)  # the unit's umask is 0077
             if self.runner.which("hostnamectl") and str(self.paths.root) == "/":
                 self.runner.run(["hostnamectl", "hostname", host], check=False)
 
@@ -212,6 +243,12 @@ class Firstboot:
         if not keys:
             return
         user = os.environ.get("FABRIC_INSTANCE_USER", "fabric")
+        if str(self.paths.root) == "/":
+            try:
+                pwd.getpwnam(user)
+            except KeyError:
+                self.log("ssh", "skipped", "no-such-user")  # never a root-owned home for a user that does not exist
+                return
         home = self.paths.root / "home" / user
         ssh_dir = home / ".ssh"
         ssh_dir.mkdir(parents=True, exist_ok=True)
@@ -222,6 +259,8 @@ class Firstboot:
             with open(ak, "a", encoding="utf-8") as fh:
                 for k in add:
                     fh.write(k + "\n")
+            rec = self.paths.state / "ssh-keys-added.json"  # what `generalise` takes out again
+            write_json(rec, {"user": user, "keys": sorted(set((read_json(rec) or {}).get("keys", []) + add))})
         os.chmod(ssh_dir, 0o700)
         os.chmod(ak, 0o600)
         if str(self.paths.root) == "/":
@@ -265,10 +304,7 @@ class Firstboot:
 
     def step_beacon(self) -> None:
         beacon_mod.send(self.paths, self.key(), door=self.door())
-        cad = int((read_json(self.paths.instance) or {}).get("cadenceSeconds") or 300)
-        dropin = self.paths.root / "etc/systemd/system/fabric-instance-beacon.timer.d/10-cadence.conf"
-        dropin.parent.mkdir(parents=True, exist_ok=True)
-        dropin.write_text(f"[Timer]\nOnUnitActiveSec={cad}s\n", encoding="utf-8")
+        beacon_mod.write_cadence(self.paths, int((read_json(self.paths.instance) or {}).get("cadenceSeconds") or 300))
         if self.runner.which("systemctl") and str(self.paths.root) == "/":
             self.runner.run(["systemctl", "daemon-reload"], check=False)
             self.runner.run(["systemctl", "enable", "--now", "fabric-instance-beacon.timer"], check=False)

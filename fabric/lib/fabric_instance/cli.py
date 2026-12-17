@@ -12,7 +12,10 @@ Exit codes: 0 done, 1 refused or failed (the code is printed), 2 usage, 75 waiti
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import shutil
+import subprocess
 import sys
 
 from . import beacon as beacon_mod
@@ -93,6 +96,10 @@ def main(argv=None) -> int:
             return 0 if out["state"] == "done" else (EX_TEMPFAIL if out.get("code") == "pairing_timeout" else 1)
         if a.cmd == "beacon":
             out = beacon_mod.send(paths, DeviceKey.load_or_create(paths.device_key, paths.kem_key))
+            if out.get("cadenceChanged") and str(paths.root) == "/" and shutil.which("systemctl"):
+                # the new interval applies from the next run of the timer
+                subprocess.run(["systemctl", "daemon-reload"], check=False)
+                subprocess.run(["systemctl", "restart", "fabric-instance-beacon.timer"], check=False)
             print(json.dumps(out, sort_keys=True))
             return 0
         if a.cmd == "status":
@@ -108,9 +115,19 @@ def main(argv=None) -> int:
             return 0
         if a.cmd == "generalise":
             paths.state.mkdir(parents=True, exist_ok=True)
+            # The seed's SSH keys this build VM was given leave with it (only those; the image's own users stay).
+            added = read_json(paths.state / "ssh-keys-added.json") or {}
+            if added.get("keys"):
+                ak = paths.root / "home" / str(added.get("user")) / ".ssh/authorized_keys"
+                if ak.is_file():
+                    keep = [ln for ln in ak.read_text(encoding="utf-8").splitlines(keepends=True)
+                            if ln.strip() not in set(added["keys"])]
+                    ak.write_text("".join(keep), encoding="utf-8")
             for f in (paths.device_key, paths.kem_key, paths.instance, paths.pending, paths.seed_copy,
                       paths.state / "grant.json", paths.state / "consent", paths.state / "data-volume.json",
-                      paths.journal):
+                      paths.state / "machine-salt", paths.state / "sent-nonces.json",
+                      paths.state / "ssh-keys-added.json", paths.journal, paths.issue,
+                      paths.root / "var/lib/fabric-data.img"):
                 if f.exists():
                     f.unlink()
             if paths.steps.exists():
@@ -124,6 +141,15 @@ def main(argv=None) -> int:
                     keep = [ln for ln in lines if "fabric-data" not in ln]
                     if keep != lines:
                         tab.write_text("".join(keep), encoding="utf-8")
+            # A clone must not keep the build VM's identity: an empty machine-id makes systemd generate one at the
+            # clone's first boot, and sshd's key service makes host keys that are missing. The marker keeps only a
+            # digest of the build's machine-id, so first boot can tell the two apart.
+            mid = paths.root / "etc/machine-id"
+            build = mid.read_text(encoding="utf-8").strip() if mid.is_file() else ""
+            if mid.is_file():
+                mid.write_text("", encoding="utf-8")
+            for key in (paths.root / "etc/ssh").glob("ssh_host_*"):
+                key.unlink()
             # First boot runs again on the clone (its last step disabled it on the build VM); the beacon waits for
             # the clone's own pairing, which re-enables it with the clone's cadence.
             wants = paths.root / "etc/systemd/system/multi-user.target.wants"
@@ -134,10 +160,11 @@ def main(argv=None) -> int:
             timers = paths.root / "etc/systemd/system/timers.target.wants/fabric-instance-beacon.timer"
             if timers.is_symlink() or timers.exists():
                 timers.unlink()
-            cadence = paths.root / "etc/systemd/system/fabric-instance-beacon.timer.d/10-cadence.conf"
+            cadence = paths.root / beacon_mod.CADENCE_DROPIN
             if cadence.exists():
                 cadence.unlink()
-            paths.generic_marker.write_text("generic\n", encoding="utf-8")
+            digest = hashlib.sha256(build.encode()).hexdigest() if build else ""
+            paths.generic_marker.write_text(f"generic {digest}".rstrip() + "\n", encoding="utf-8")
             print("generalised: the next boot makes a new identity and reads a new seed")
             return 0
     except LayerError as exc:

@@ -13,17 +13,23 @@ from __future__ import annotations
 import datetime as _dt
 import hashlib
 import hmac
+import os
 import platform
+import re
 import socket
 import time
 from typing import Callable, Optional
 
-from .core import (LAYER_VERSION, DeviceKey, LayerError, Paths, _secret_file, b64url, door_key, iso, new_token,
-                   new_ulid, parse_iso, read_json, user_code, utcnow, verify, write_json)
+from .core import (LAYER_VERSION, ULID_RE, DeviceKey, LayerError, Paths, _secret_file, b64url, door_key, iso,
+                   new_token, new_ulid, parse_iso, read_json, user_code, utcnow, verify, write_json)
+
+DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 from .beacon import omarchy_version as beacon_version
 from .door import Door
 
-GRANT_MAX_TTL_S = 300
+# The longest grant a door may issue per mode (the contract: 900 s local; cloud up to 24 hours, capped by the claim
+# deadline). A grant living longer is refused.
+GRANT_MAX_TTL_S = {"local": 900, "cloud": 86400}
 
 
 ARCHES = {"aarch64": "arm64", "arm64": "arm64", "x86_64": "x86_64", "amd64": "x86_64"}
@@ -54,9 +60,30 @@ def machine_facts(paths: Paths) -> dict:
             "osVersion": ("omarchy-" + version if version else "omarchy")[:32]}
 
 
+def _rotate_keys(paths: Paths, seed: dict) -> None:
+    """A door uses a device key for one pairing only: after a local pairing ends without an instance, the next request
+    goes out with fresh keys. A cloud VM keeps its key, because the cloud pinned it at the first request and another key
+    for the same cloud is a contest that fails the cloud."""
+    if seed["mode"] != "local" or read_json(paths.instance):
+        return
+    for f in (paths.device_key, paths.kem_key):
+        if f.exists():
+            f.unlink()
+
+
+def _abandon(paths: Paths, seed: dict) -> None:
+    for f in (paths.pending, paths.state / "grant.json"):
+        if f.exists():
+            f.unlink()
+    clear_code(paths)
+    _rotate_keys(paths, seed)
+
+
 def start(paths: Paths, seed: dict, door: Door, key: DeviceKey, now: Optional[_dt.datetime] = None,
           image_digest: Optional[str] = None) -> dict:
     t = now or utcnow()
+    if image_digest is not None and not DIGEST_RE.match(image_digest):
+        raise LayerError("image_digest", "the image manifest digest is sha256:<64 hex>")
     nonce = new_token(32)
     body = {"schema": "pairing-request/1", "requestId": new_ulid(t), "purpose": "create", "mode": seed["mode"],
             "deviceKey": {"alg": "ed25519", "publicKey": b64url(key.public)},
@@ -68,14 +95,29 @@ def start(paths: Paths, seed: dict, door: Door, key: DeviceKey, now: Optional[_d
             "requestedAt": iso(t)}
     if seed["mode"] == "cloud":
         body["cloud"] = {"cloudId": seed["pairing"]["cloudId"]}
-    secret = seed["pairing"].get("provisioningSecret") if seed["mode"] == "cloud" else None
-    answer = door.request(key.sign(body), provision_secret=secret)
-    if answer.get("requestId") not in (None, body["requestId"]):
-        raise LayerError("door_mismatch", "the door answered for another request")
+    # Every nonce this key sent is kept: the door may answer a retry with the request it already holds ("existing"),
+    # whose grant echoes the first nonce.
+    nonces = [n for n in ((read_json(paths.state / "sent-nonces.json") or {}).get(b64url(key.public)) or [])][-8:]
+    write_json(paths.state / "sent-nonces.json", {b64url(key.public): nonces + [nonce]})
     pending = {"requestId": body["requestId"], "nonce": nonce, "mode": seed["mode"],
                "userCode": user_code(key.public, nonce), "fingerprint": key.fingerprint,
-               "confirmAt": seed["pairing"]["platformUrl"], "expiresAt": answer.get("expiresAt"),
-               "pollAfterSeconds": answer.get("pollAfterSeconds") or 5}
+               "confirmAt": seed["pairing"]["platformUrl"], "expiresAt": None, "pollAfterSeconds": 5, "sent": False}
+    # Written before the send: if the answer is lost, the next run polls this request instead of sending a second one.
+    write_json(paths.pending, pending)
+    secret = seed["pairing"].get("provisioningSecret") if seed["mode"] == "cloud" else None
+    try:
+        answer = door.request(key.sign(body), provision_secret=secret)
+    except LayerError as exc:
+        if exc.code != "door_unreachable":  # a definite refusal: nothing is pending at the door
+            _abandon(paths, seed)
+        raise
+    rid = answer.get("requestId")
+    if rid not in (None, body["requestId"]):
+        if not (answer.get("existing") and isinstance(rid, str) and ULID_RE.match(rid)):
+            raise LayerError("door_mismatch", "the door answered for another request")
+        pending["requestId"] = rid  # the door's live pairing for this key, made by an earlier attempt
+    pending.update({"expiresAt": answer.get("expiresAt"), "pollAfterSeconds": answer.get("pollAfterSeconds") or 5,
+                    "sent": True})
     write_json(paths.pending, pending)
     show_code(paths, pending)
     return pending
@@ -92,6 +134,7 @@ def show_code(paths: Paths, pending: dict) -> None:
     for path in (paths.issue, paths.run_dir / "pairing.txt"):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
+        os.chmod(path, 0o644)  # the person's desktop and getty read it; the unit's umask is 0077
 
 
 def clear_code(paths: Paths) -> None:
@@ -100,12 +143,13 @@ def clear_code(paths: Paths) -> None:
             path.unlink()
 
 
-def check_grant(grant: dict, seed: dict, key: DeviceKey, pending: dict, now: _dt.datetime) -> None:
+def check_grant(paths: Paths, grant: dict, seed: dict, key: DeviceKey, pending: dict, now: _dt.datetime) -> None:
     if not verify(door_key(seed), grant):
         raise LayerError("bad_door_signature", "the grant is not signed by the pinned door key")
     if grant.get("schema") != "pairing-grant/1" or grant.get("oneTime") is not True:
         raise LayerError("grant_invalid", "not a one-time pairing-grant/1")
-    if grant.get("requestId") != pending["requestId"] or grant.get("nonce") != pending["nonce"]:
+    sent = (read_json(paths.state / "sent-nonces.json") or {}).get(b64url(key.public)) or [pending["nonce"]]
+    if grant.get("requestId") != pending["requestId"] or grant.get("nonce") not in sent:
         raise LayerError("grant_mismatch", "the grant answers another request")
     if grant.get("devicePublicKey") != b64url(key.public) or grant.get("deviceKeyId") != key.key_id:
         raise LayerError("grant_mismatch", "the grant is for another device key")
@@ -115,8 +159,10 @@ def check_grant(grant: dict, seed: dict, key: DeviceKey, pending: dict, now: _dt
         issued, expires = parse_iso(grant["issuedAt"]), parse_iso(grant["expiresAt"])
     except (KeyError, ValueError):
         raise LayerError("grant_invalid", "the grant has no valid issue or expiry time")
-    if (expires - issued).total_seconds() > GRANT_MAX_TTL_S:
-        raise LayerError("grant_invalid", "a grant lives at most 300 seconds")
+    if (expires - issued).total_seconds() > GRANT_MAX_TTL_S[seed["mode"]] + 60:
+        raise LayerError("grant_invalid", f"a {seed['mode']} grant lives at most {GRANT_MAX_TTL_S[seed['mode']]} s")
+    if grant.get("sealed"):
+        raise LayerError("grant_invalid", "sealed items need a layer that opens them; this one does not yet")
     if expires <= now:
         raise LayerError("grant_expired", "the grant expired before it was acknowledged")
 
@@ -124,20 +170,30 @@ def check_grant(grant: dict, seed: dict, key: DeviceKey, pending: dict, now: _dt
 def finish(paths: Paths, seed: dict, door: Door, key: DeviceKey, *, sleep: Callable[[float], None] = time.sleep,
            max_wait_s: float = 600.0, now: Callable[[], _dt.datetime] = utcnow,
            consent: Callable[[dict], bool] = lambda grant: True) -> dict:
-    """Poll until the door grants, check the grant, ask consent (local mode), acknowledge it once, record it."""
+    """Poll until the door grants, check the grant, ask consent (local mode), record it, acknowledge it, finish.
+
+    The grant and the ack's content are stored before the ack, so a lost ack answer is repeated on the next run (the
+    door answers a repeated ack with its first result) instead of starting over on a cloud whose secret is spent."""
     pending = read_json(paths.pending)
     if not pending:
         raise LayerError("no_pairing", "start pairing first")
+    if pending.get("ack"):
+        return _acknowledge(paths, seed, door, key, pending, now)
     interval = float(pending.get("pollAfterSeconds") or 5)
     waited = 0.0
     while True:
-        ans = door.poll(pending["requestId"])
+        try:
+            ans = door.poll(pending["requestId"])
+        except LayerError as exc:
+            if exc.code in ("not_found", "http_404"):  # the door never got the request: the next run asks anew
+                _abandon(paths, seed)
+                raise LayerError("pairing_lost", "the door holds no such request; the next run asks again")
+            raise
         state = ans["state"]
         if state == "granted":
             break
         if state in ("denied", "expired"):
-            paths.pending.unlink()
-            clear_code(paths)
+            _abandon(paths, seed)
             raise LayerError(f"pairing_{state}", "the door did not grant this request; the next run asks again")
         interval = max(interval, float(ans.get("pollAfterSeconds") or interval))
         if state == "slow_down":
@@ -147,18 +203,27 @@ def finish(paths: Paths, seed: dict, door: Door, key: DeviceKey, *, sleep: Calla
         sleep(interval)
         waited += interval
     grant = ans["grant"]
-    check_grant(grant, seed, key, pending, now())
+    check_grant(paths, grant, seed, key, pending, now())
     accepted = seed["mode"] == "cloud" or bool(consent(grant))
-    local_id = new_ulid(now())
-    door.ack(pending["requestId"], key.sign({"schema": "pairing-ack/1", "requestId": pending["requestId"],
-                                             "grantId": grant["grantId"], "localInstanceId": local_id,
-                                             "accepted": accepted, "at": iso(now())}))
-    if not accepted:
-        paths.pending.unlink()
-        clear_code(paths)
-        raise LayerError("consent_refused", "the person at this machine refused the binding")
     write_json(paths.state / "grant.json", grant)  # sealed items stay sealed to the KEM key
-    local = {"schema": "instance-local/1", "instanceId": grant["instanceId"], "localInstanceId": local_id,
+    pending["ack"] = {"grantId": grant["grantId"], "localInstanceId": new_ulid(now()), "accepted": accepted}
+    write_json(paths.pending, pending)
+    return _acknowledge(paths, seed, door, key, pending, now)
+
+
+def _acknowledge(paths: Paths, seed: dict, door: Door, key: DeviceKey, pending: dict,
+                 now: Callable[[], _dt.datetime]) -> dict:
+    a = pending["ack"]
+    door.ack(pending["requestId"], key.sign({"schema": "pairing-ack/1", "requestId": pending["requestId"],
+                                             "grantId": a["grantId"], "localInstanceId": a["localInstanceId"],
+                                             "accepted": a["accepted"], "at": iso(now())}))
+    if not a["accepted"]:
+        _abandon(paths, seed)
+        raise LayerError("consent_refused", "the person at this machine refused the binding")
+    grant = read_json(paths.state / "grant.json")
+    if not grant or grant.get("grantId") != a["grantId"]:
+        raise LayerError("grant_lost", "the acknowledged grant is not on this machine")
+    local = {"schema": "instance-local/1", "instanceId": grant["instanceId"], "localInstanceId": a["localInstanceId"],
              "instance": grant["instance"], "account": grant["account"], "deviceKeyId": grant["deviceKeyId"],
              "fingerprint": key.fingerprint, "platformUrl": seed["pairing"]["platformUrl"],
              "endpoints": grant.get("endpoints"), "cadenceSeconds": (grant.get("beacon") or {}).get("cadenceSeconds"),

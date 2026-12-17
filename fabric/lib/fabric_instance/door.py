@@ -24,6 +24,16 @@ from .core import DeviceKey, LayerError, _door_url_ok
 USER_AGENT = "fabric-instance/0.2 (+omarchy)"
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """A redirect is refused: a seed or the provisioning secret never follows one to another host or scheme."""
+
+    def redirect_request(self, *a, **kw):
+        return None
+
+
+NO_REDIRECT = urllib.request.build_opener(_NoRedirect)
+
+
 class Door:
     def __init__(self, url: str, key: Optional[DeviceKey] = None, timeout: float = 20.0):
         if not _door_url_ok(url):
@@ -46,7 +56,7 @@ class Door:
         req = urllib.request.Request(self.url + path, data=data if body is not None else None, method=method,
                                      headers=headers)
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            with NO_REDIRECT.open(req, timeout=self.timeout) as resp:
                 return resp.status, json.loads(resp.read().decode("utf-8") or "{}")
         except urllib.error.HTTPError as exc:
             try:

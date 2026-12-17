@@ -366,7 +366,8 @@ class LayerInstallTest(unittest.TestCase):
             for rel in ("usr/bin/fabric-instance", "usr/lib/fabric-instance/fabric_instance/cli.py",
                         "usr/lib/systemd/system/fabric-instance-firstboot.service",
                         "usr/lib/systemd/system/fabric-instance-beacon.timer",
-                        "usr/share/fabric-instance/fabric-node-seed-instance.schema.json"):
+                        "usr/share/fabric-instance/fabric-node-seed-instance.schema.json",
+                        "usr/share/fabric-instance/metadata-urls"):
                 self.assertTrue((root / rel).is_file(), rel)
             self.assertEqual(stat.S_IMODE((root / "var/lib/fabric-instance").stat().st_mode), 0o700)
             link = root / "etc/systemd/system/multi-user.target.wants/fabric-instance-firstboot.service"
@@ -458,6 +459,7 @@ class DataVolumeTest(unittest.TestCase):
             enroll = runner.calls[heads.index("systemd-cryptenroll")]
             self.assertIn("--tpm2-device", enroll)
             self.assertFalse((self.r.root / "run/fabric-instance/data-volume.key").exists())
+            self.assertFalse((self.r.root / "run/fabric-instance/private/data-volume.key").exists())
             self.assertEqual(read_json(self.r.paths.state / "data-volume.json")["state"], "encrypted")
             self.assertIn("tpm2-device=auto", (self.r.root / "etc/crypttab").read_text())
             self.assertIn("/var/lib/fabric-instance/data", (self.r.root / "etc/fstab").read_text())
@@ -582,7 +584,13 @@ class MetadataSeedTest(unittest.TestCase):
                     listing.parent.mkdir(parents=True)
                     listing.write_text("http://example.com/user-data\n"
                                        f"http://127.0.0.1:{srv.server_address[1]}/metadata/v1/user-data\n")
-                    out = fb(r).run()
+                    out = fb(r).run()  # loopback metadata is a test-only address: refused without the switch
+                    self.assertEqual((out["at_step"], out["code"]), ("seed", "no_seed"), out)
+                    os.environ["FABRIC_INSTANCE_TEST_METADATA"] = "1"
+                    try:
+                        out = fb(r).run()
+                    finally:
+                        os.environ.pop("FABRIC_INSTANCE_TEST_METADATA", None)
                     self.assertEqual((out["at_step"], out["code"]), ("pair", "pairing_timeout"), out)
                     self.assertEqual(read_json(r.paths.seed_copy)["pairing"]["cloudId"], seed["pairing"]["cloudId"])
                 finally:
@@ -649,3 +657,232 @@ class ContractShapeTest(unittest.TestCase):
                 self.assertEqual(validate_seed(s), [], cid)
             s = seed_for(door, "cloud", secret=new_secret(), cloud_id="cloud-1")
             self.assertTrue(any("cloudId" in p for p in validate_seed(s)))
+
+
+class FailRunner(DryRunner):
+    """A dry runner where named commands fail (exit 1, which `check=True` turns into a refusal)."""
+
+    def __init__(self, present=(), fail=(), rc=None):
+        super().__init__(present)
+        self.fail = set(fail)
+        self.rc = rc or {}
+
+    def run(self, argv, check=True):
+        self.calls.append(list(argv))
+        rc = self.rc.get(argv[0], 1 if argv[0] in self.fail else 0)
+        if check and rc:
+            raise LayerError("command_failed", f"{argv[0]} exited {rc}")
+        return rc
+
+
+class ResumeAndRetryTest(unittest.TestCase):
+    """The door's own rules: grants live up to 900 s local and 24 h cloud, one device key per pairing, a repeated ack
+    answers the first result; and the answers that get lost on the way."""
+
+    def setUp(self):
+        self.r = Root()
+
+    def tearDown(self):
+        self.r.close()
+
+    def test_grants_of_the_contract_lifetimes_are_accepted_and_longer_ones_refused(self):
+        with FakeDoor() as door:  # the loopback door issues 900 s local grants, as the contract does
+            self.r.put_seed(seed_for(door))
+            fb(self.r).run()
+            door.confirm(read_json(self.r.paths.pending)["userCode"])
+            self.assertEqual(fb(self.r, consent=lambda g: True).run()["state"], "done")
+        r2 = Root()
+        try:
+            with FakeDoor() as door:
+                def long(g):
+                    g["expiresAt"] = iso(utcnow() + _dt.timedelta(hours=2))
+                    return g
+                door.grant_hook = long
+                r2.put_seed(seed_for(door))
+                fb(r2).run()
+                door.confirm(read_json(r2.paths.pending)["userCode"])
+                self.assertEqual(fb(r2, consent=lambda g: True).run()["code"], "grant_invalid")
+        finally:
+            r2.close()
+
+    def test_a_denied_local_pairing_asks_again_with_a_new_device_key(self):
+        with FakeDoor() as door:
+            self.r.put_seed(seed_for(door))
+            fb(self.r).run()
+            first = read_json(self.r.paths.pending)
+            door.confirm(first["userCode"], approve=False)
+            self.assertEqual(fb(self.r).run()["code"], "pairing_denied")
+            self.assertEqual(fb(self.r).run()["code"], "pairing_timeout")  # a new request, not a refusal
+            second = read_json(self.r.paths.pending)
+            self.assertNotEqual(first["fingerprint"], second["fingerprint"])
+            door.confirm(second["userCode"])
+            self.assertEqual(fb(self.r, consent=lambda g: True).run()["state"], "done")
+
+    def test_a_lost_request_answer_is_resumed_by_polling_the_same_request(self):
+        with FakeDoor() as door:
+            self.r.put_seed(seed_for(door))
+            door.drop_reply.add("request")
+            self.assertEqual(fb(self.r).run()["code"], "door_unreachable")
+            pending = read_json(self.r.paths.pending)
+            self.assertEqual(len(door.requests), 1)
+            self.assertEqual(fb(self.r).run()["code"], "pairing_timeout")
+            self.assertEqual(len(door.requests), 1, "no second request")
+            self.assertEqual(read_json(self.r.paths.pending)["requestId"], pending["requestId"])
+            door.confirm(pending["userCode"])
+            self.assertEqual(fb(self.r, consent=lambda g: True).run()["state"], "done")
+
+    def test_a_lost_ack_answer_on_a_cloud_vm_is_repeated_and_the_vm_pairs(self):
+        with FakeDoor() as door:
+            seed = seed_for(door, "cloud", secret=new_secret())
+            self.r.put_seed(seed)
+            fb(self.r).run()
+            door.confirm_cloud(seed["pairing"]["cloudId"])
+            door.drop_reply.add("ack")
+            self.assertEqual(fb(self.r).run()["code"], "door_unreachable")
+            self.assertIsNone(read_json(self.r.paths.instance))
+            out = fb(self.r).run()
+            self.assertEqual(out["state"], "done", out)
+            rid = next(iter(door.requests))
+            self.assertEqual(door.requests[rid]["acks"], 1, "the door counted one ack, answered twice")
+            self.assertEqual(read_json(self.r.paths.instance)["instanceId"],
+                             door.clouds[seed["pairing"]["cloudId"]]["instanceId"])
+
+    def test_a_cloud_retry_after_a_lost_pending_adopts_the_doors_live_request(self):
+        with FakeDoor() as door:
+            seed = seed_for(door, "cloud", secret=new_secret())
+            self.r.put_seed(seed)
+            fb(self.r).run()
+            first = read_json(self.r.paths.pending)["requestId"]
+            self.r.paths.pending.unlink()  # the machine lost its pending file; its key and the cloud's pin remain
+            fb(self.r).run()
+            self.assertEqual(read_json(self.r.paths.pending)["requestId"], first)
+            door.confirm_cloud(seed["pairing"]["cloudId"])
+            self.assertEqual(fb(self.r).run()["state"], "done")
+
+    def test_sealed_items_and_a_bad_image_digest_are_refused(self):
+        from fabric_instance import pairing
+        with FakeDoor() as door:
+            def sealed(g):
+                g["sealed"] = [{"kind": "x"}]
+                return g
+            door.grant_hook = sealed
+            self.r.put_seed(seed_for(door))
+            fb(self.r).run()
+            door.confirm(read_json(self.r.paths.pending)["userCode"])
+            self.assertEqual(fb(self.r, consent=lambda g: True).run()["code"], "grant_invalid")
+            key = DeviceKey.load_or_create(self.r.paths.device_key, self.r.paths.kem_key)
+            with self.assertRaises(LayerError) as cm:
+                pairing.start(self.r.paths, seed_for(door), None, key, image_digest="sha256:short")
+            self.assertEqual(cm.exception.code, "image_digest")
+
+    def test_the_door_call_never_follows_a_redirect(self):
+        import http.server
+        import threading
+        from fabric_instance.door import Door
+        seen = []
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_POST(self):
+                seen.append((self.path, self.headers.get("Authorization")))
+                self.send_response(302)
+                self.send_header("Location", "/elsewhere")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            do_GET = do_POST
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            with self.assertRaises(LayerError):
+                Door(f"http://127.0.0.1:{srv.server_address[1]}").request({"schema": "x"}, provision_secret="s" * 30)
+            self.assertEqual([p for p, _ in seen], ["/v1/instances/pairings"], "the redirect was not followed")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
+class CloneAndVolumeTest(unittest.TestCase):
+    def setUp(self):
+        self.r = Root()
+
+    def tearDown(self):
+        self.r.close()
+
+    def _generalise(self):
+        rc = subprocess.run([str(LAYER / "bin/fabric-instance"), "--root", str(self.r.root), "generalise"],
+                            capture_output=True, text=True).returncode
+        self.assertEqual(rc, 0)
+
+    def test_generalise_clears_identity_and_the_seed_keys_and_identity_runs_before_any_seed(self):
+        with FakeDoor() as door:
+            self.r.put_seed(seed_for(door))
+            (self.r.paths.state).mkdir(parents=True, exist_ok=True)
+            (self.r.paths.state / "consent").write_text("yes")
+            fb(self.r).run()
+            door.confirm(read_json(self.r.paths.pending)["userCode"])
+            self.assertEqual(fb(self.r).run()["state"], "done")
+        os.environ.setdefault("FABRIC_INSTANCE_USER", "fabric")
+        ak = self.r.root / "home/fabric/.ssh/authorized_keys"
+        ak.write_text("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOwnImage image-user\n" + ak.read_text())
+        (self.r.root / "etc/machine-id").write_text("0123456789abcdef0123456789abcdef\n")
+        (self.r.root / "etc/ssh").mkdir(parents=True, exist_ok=True)
+        (self.r.root / "etc/ssh/ssh_host_ed25519_key").write_text("build host key")
+        self._generalise()
+        self.assertEqual((self.r.root / "etc/machine-id").read_text(), "")
+        self.assertEqual(list((self.r.root / "etc/ssh").glob("ssh_host_*")), [])
+        self.assertEqual(ak.read_text(), "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOwnImage image-user\n")
+        for name in ("machine-salt", "sent-nonces.json", "ssh-keys-added.json"):
+            self.assertFalse((self.r.paths.state / name).exists(), name)
+        # the clone boots with no seed at all: identity still runs (first), the build's machine-id never comes back
+        (self.r.root / "etc/machine-id").write_text("0123456789abcdef0123456789abcdef\n")  # as if restored
+        (self.r.media / "fabric-node-seed.json").unlink()  # the build's seed drive is not attached to the clone
+        runner = DryRunner(present={"systemd-machine-id-setup", "ssh-keygen", "systemctl"})
+        out = fb(self.r, runner=runner).run()
+        self.assertEqual((out["at_step"], out["code"]), ("seed", "no_seed"))
+        self.assertEqual((self.r.root / "etc/machine-id").read_text(), "")  # handed to systemd-machine-id-setup
+        self.assertIn(["systemd-machine-id-setup"], runner.calls)
+        self.assertFalse(self.r.paths.generic_marker.exists())
+
+    def test_a_failed_enrolment_defers_the_volume_and_pairing_goes_on(self):
+        with FakeDoor() as door:
+            seed = seed_for(door, "cloud", secret=new_secret())
+            self.r.put_seed(seed)
+            (self.r.root / "dev").mkdir(parents=True, exist_ok=True)
+            (self.r.root / "dev/tpmrm0").write_text("")
+            tools = {"cryptsetup", "systemd-cryptenroll", "mkfs.btrfs"}
+            runner = FailRunner(present=tools, fail={"systemd-cryptenroll"})
+            self.assertEqual(fb(self.r, runner=runner).run()["at_step"], "pair")
+            heads = [c[:2] for c in runner.calls]
+            self.assertEqual(heads[0], ["cryptsetup", "close"], "a stale mapping is closed first")
+            self.assertEqual(read_json(self.r.paths.state / "data-volume.json")["reason"], "setup-failed")
+            self.assertFalse(list((self.r.root / "run/fabric-instance").rglob("*.key")))
+
+    def test_encrypted_is_reported_only_when_the_volume_is_mounted(self):
+        with FakeDoor() as door:
+            seed = seed_for(door, "cloud", secret=new_secret())
+            self.r.put_seed(seed)
+            (self.r.root / "dev").mkdir(parents=True, exist_ok=True)
+            (self.r.root / "dev/tpmrm0").write_text("")
+            runner = FailRunner(present={"cryptsetup", "systemd-cryptenroll", "mkfs.btrfs"}, rc={"mountpoint": 1})
+            fb(self.r, runner=runner).run()
+            rec = read_json(self.r.paths.state / "data-volume.json")
+            self.assertEqual((rec["state"], rec["reason"]), ("deferred", "not-mounted"))
+
+    def test_the_cadence_drop_in_replaces_the_default_and_follows_the_door(self):
+        with FakeDoor() as door:
+            self.r.put_seed(seed_for(door, "cloud", secret=new_secret()))
+            seed = read_json(self.r.media / "fabric-node-seed.json")
+            fb(self.r).run()
+            door.confirm_cloud(seed["pairing"]["cloudId"])
+            self.assertEqual(fb(self.r).run()["state"], "done")
+            dropin = self.r.root / beacon_mod.CADENCE_DROPIN
+            self.assertEqual(dropin.read_text(), "[Timer]\nOnUnitActiveSec=\nOnUnitActiveSec=120s\n")
+            door.cadence = 600
+            key = DeviceKey.load_or_create(self.r.paths.device_key, self.r.paths.kem_key)
+            out = beacon_mod.send(self.r.paths, key)
+            self.assertTrue(out["cadenceChanged"])
+            self.assertIn("OnUnitActiveSec=600s", dropin.read_text())

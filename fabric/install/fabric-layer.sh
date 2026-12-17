@@ -40,6 +40,7 @@ for u in "$src"/system/*.service "$src"/system/*.timer; do
 done
 put 0644 "$src/schemas/fabric-node-seed-instance.schema.json" /usr/share/fabric-instance/fabric-node-seed-instance.schema.json
 put 0644 "$src/README.md" /usr/share/doc/fabric-instance/README.md
+put 0644 "$src/system/metadata-urls" /usr/share/fabric-instance/metadata-urls
 
 mkdir -p "$root/var/lib/fabric-instance" "$root/var/log/fabric-instance" "$root/etc/fabric-instance"
 chmod 0700 "$root/var/lib/fabric-instance" "$root/etc/fabric-instance"

@@ -111,10 +111,22 @@ ssh_vm "sudo $pl --active"
 
 echo "[5] generalise"
 ssh_vm 'sudo fabric-instance generalise && sudo rm -rf /tmp/fabric-layer && rm -f ~/.bash_history && sudo passwd -l omarchy >/dev/null'
-ssh_vm 'sed -i "/omarchy-iso-test/d" ~/.ssh/authorized_keys; sudo systemctl poweroff' || true
+ssh_vm 'sed -i "/omarchy-iso-test/d" ~/.ssh/authorized_keys'
+ssh_vm 'sudo systemctl poweroff' || true  # the connection drops as the VM goes down
 
 echo "[6] capture"
-run_disk="$(ls -td "$base_dir"/runs/*/run.qcow2 | head -n1)"
+run_dir="$(ls -td "$base_dir"/runs/*/ | head -n1)"
+run_disk="${run_dir%/}/run.qcow2"
+pidfile="${run_dir%/}/qemu.pid"
+# The harness daemonised QEMU (-pidfile, -daemonize): capture only after it has exited, never a half shut-down disk.
+for _ in $(seq 1 120); do
+  [[ -f $pidfile ]] && kill -0 "$(cat "$pidfile")" 2>/dev/null || break
+  sleep 1
+done
+if [[ -f $pidfile ]] && kill -0 "$(cat "$pidfile")" 2>/dev/null; then
+  echo "build-cloud-image: the VM did not power off within 120 s; nothing captured" >&2
+  exit 1
+fi
 qemu-img convert -O "$format" "$run_disk" "$out/omarchy-fabric-instance-$arch.$format"
 (cd "$out" && sha256sum ./*."$format" > SHA256SUMS)
 python3 -I - "$out" "$arch" "$format" "$(git -C "$layer/.." rev-parse HEAD)" "$(git -C "$iso_repo" rev-parse HEAD)" \

@@ -72,8 +72,15 @@ and beats, with the volume deferred and the beacon check `disk-encrypted` failin
 
 The image holds no secret. A cloud seed holds one, the order's provisioning secret: it travels only in the
 `Authorization: Provision` header of the pairing request (never in a body), the door keeps only its SHA-256 and drops
-it at the claim, and the machine deletes it as soon as it is paired. The door key is pinned by the seed: a grant signed
-by any other key is refused.
+it at the claim, and the machine deletes its own copies (`/etc/fabric-instance/seed.json` and the copy in its state
+folder) as soon as it is paired. A copy the machine cannot delete may remain where the provider put it (a read-only
+`cidata` drive, the metadata service's user data); it is worthless after the claim, because the secret is single use.
+The door key is pinned by the seed: a grant signed by any other key is refused, and no door call follows a redirect.
+
+A pairing survives lost answers: the request is recorded before it is sent (a lost answer is resumed by polling the
+same request), the grant and the ack are recorded before the ack (a lost ack answer is repeated, and the door answers
+a repeated ack with its first result), and a local pairing that ends without an instance asks again with new device
+keys, because the door uses a device key for one pairing only. A cloud VM keeps its key: the cloud pinned it.
 
 ## The handshake
 

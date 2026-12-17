@@ -36,6 +36,8 @@ class FakeDoor:
         self.grant_hook = None  # tests tamper with a grant through this
         self.cadence = 120
         self.desired = None
+        self.used_keys = set()      # a device key is used for one pairing only (the contract's door rule)
+        self.drop_reply = set()     # "request" / "ack": process the call, then hang up without an answer
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
@@ -99,7 +101,8 @@ class FakeDoor:
                                              "mode": r["mode"]},
              "account": {"subject": "personal", "estate": None, "owner": "psp_fixture0001", "role": "owner"},
              "deviceKeyId": device_key_id(pub), "devicePublicKey": r["publicKey"], "nonce": r["nonce"],
-             "oneTime": True, "issuedAt": iso(t), "expiresAt": iso(t + _dt.timedelta(seconds=300)),
+             "oneTime": True, "issuedAt": iso(t),
+             "expiresAt": iso(t + _dt.timedelta(seconds=86400 if r["mode"] == "cloud" else 900)),
              "endpoints": {"base": self.url + "/v1/instances", "beacon": f"{self.url}/v1/instances/{iid}/beacons",
                            "registration": f"{self.url}/v1/instances/{iid}", "enrolment": f"{self.url}/v1/instances/{iid}/enrolment"},
              "beacon": {"cadenceSeconds": self.cadence}, "entitlement": None,
@@ -176,6 +179,12 @@ class FakeDoor:
                         return self._err(409, "conflict", "clock")
                     if (pub_b64, msg["nonce"]) in door.seen or msg["requestId"] in door.requests:
                         return self._err(409, "replay")
+                    live = [rid for rid, x in door.requests.items()
+                            if x["publicKey"] == pub_b64 and x["state"] in ("pending", "granted")]
+                    if msg["mode"] == "cloud" and live:  # the VM retried: the door answers its live pairing
+                        return self._send(202, {"requestId": live[0], "pollAfterSeconds": 0, "existing": True})
+                    if pub_b64 in door.used_keys:
+                        return self._err(409, "conflict", "a device key is used for one pairing only")
                     cloud_id = None
                     if msg["mode"] == "cloud":
                         cloud_id = (msg.get("cloud") or {}).get("cloudId")
@@ -187,14 +196,23 @@ class FakeDoor:
                         if "secret" in json.dumps(msg).lower() and auth[len("Provision "):] in raw.decode():
                             return self._err(400, "secret_in_body")
                     door.seen.add((pub_b64, msg["nonce"]))
+                    door.used_keys.add(pub_b64)
                     door.requests[msg["requestId"]] = {"publicKey": pub_b64, "nonce": msg["nonce"],
                                                        "mode": msg["mode"], "cloudId": cloud_id, "state": "pending",
                                                        "code": user_code(pub, msg["nonce"]), "acked": False}
+                    if "request" in door.drop_reply:
+                        door.drop_reply.discard("request")
+                        self.close_connection = True
+                        return None
                     return self._send(202, {"requestId": msg["requestId"],
                                             "expiresAt": iso(utcnow() + _dt.timedelta(minutes=10)),
                                             "pollAfterSeconds": 0})
                 if len(parts) == 5 and parts[:3] == ["v1", "instances", "pairings"] and parts[4] == "ack":
                     r = door.requests.get(parts[3])
+                    if r and r["state"] == "acked" and r.get("ackResult") is not None \
+                            and msg.get("grantId") == r["grant"]["grantId"] and self._call_ok(r["publicKey"], raw) \
+                            and verify(b64url_bytes(r["publicKey"]), msg):
+                        return self._send(200, r["ackResult"])  # a repeated ack answers the first result
                     if not r or r["state"] != "granted":
                         return self._err(410, "gone")
                     if not self._call_ok(r["publicKey"], raw):
@@ -205,9 +223,15 @@ class FakeDoor:
                     if msg.get("grantId") != r["grant"]["grantId"]:
                         return self._err(409, "conflict", "grant id")
                     r["state"] = "acked"
+                    r["acks"] = r.get("acks", 0) + 1
                     if msg.get("accepted"):
                         door.instances[r["grant"]["instanceId"]] = {"device": r["publicKey"], "seq": 0}
-                    return self._send(200, {"accepted": bool(msg.get("accepted"))})
+                    r["ackResult"] = {"accepted": bool(msg.get("accepted"))}
+                    if "ack" in door.drop_reply:
+                        door.drop_reply.discard("ack")
+                        self.close_connection = True
+                        return None
+                    return self._send(200, r["ackResult"])
                 if len(parts) == 4 and parts[:2] == ["v1", "instances"] and parts[3] == "beacons":
                     inst = door.instances.get(parts[2])
                     if not inst:
