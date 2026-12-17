@@ -1,0 +1,15 @@
+[Unit]
+Description=Fabric instance: mount a cidata seed drive read-only, when one is attached
+ConditionPathExists=!/var/lib/fabric-instance/steps/seed
+ConditionPathExists=/dev/disk/by-label/cidata
+Before=fabric-instance-firstboot.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/mkdir -p /run/fabric-instance/cidata
+ExecStart=/usr/bin/mount -o ro,nosuid,nodev,noexec /dev/disk/by-label/cidata /run/fabric-instance/cidata
+ExecStop=/usr/bin/umount /run/fabric-instance/cidata
+
+[Install]
+WantedBy=multi-user.target

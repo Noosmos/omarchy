@@ -1,0 +1,134 @@
+#!/bin/bash
+# Build the Fabric cloud image: Omarchy installed unattended in a VM, the Fabric instance layer added, the disk
+# generalised and captured as one qcow2 (or raw) that a cloud provider boots once per instance.
+#
+#   fabric/build/build-cloud-image.sh --iso <omarchy.iso> --iso-repo <omarchy-iso checkout> --out <dir>
+#                                     [--arch x86_64|aarch64] [--format qcow2|raw] [--port 2222] [--plan]
+#
+# It reuses upstream's own VM harness (omarchy-iso's bin/omarchy-iso-test): that installs from the ISO in headless
+# QEMU, unlocks the disk, authorises an SSH key and leaves the VM running (--keep-running). This script then copies
+# the layer in over SSH, installs it with its units enabled, turns on Passwordless Login so the VM boots with nobody
+# at the console, generalises (`fabric-instance generalise`: no device
+# key, no machine-id, no SSH host keys, no authorised build key), powers off and flattens the disk.
+#
+# Host: Linux with /dev/kvm, qemu-system-<arch>, qemu-img, ssh. A host without them gets exit 3 and the reason.
+# --plan prints the steps and the host check and changes nothing.
+#
+# What a built image still lacks (fabric/docs/design.md, security floors): each VM must get its own LUKS volume key on first
+# boot (the image's key file is the same in every copy). Until that first-boot step ships, provider-level disk
+# encryption is the at-rest protection and the image is for test VMs only.
+set -euo pipefail
+
+iso="" iso_repo="" out="" arch="$(uname -m)" format=qcow2 port=2222 plan=0
+[[ $arch == "arm64" ]] && arch=aarch64
+while (( $# )); do
+  case $1 in
+    --iso) iso=${2:?}; shift 2 ;;
+    --iso-repo) iso_repo=${2:?}; shift 2 ;;
+    --out) out=${2:?}; shift 2 ;;
+    --arch) arch=${2:?}; shift 2 ;;
+    --format) format=${2:?}; shift 2 ;;
+    --port) port=${2:?}; shift 2 ;;
+    --plan) plan=1; shift ;;
+    -h|--help) sed -n '2,21p' "$0"; exit 0 ;;
+    *) echo "build-cloud-image: unknown argument $1" >&2; exit 2 ;;
+  esac
+done
+[[ $arch == "x86_64" || $arch == "aarch64" ]] || { echo "build-cloud-image: --arch is x86_64 or aarch64" >&2; exit 2; }
+[[ $format == "qcow2" || $format == "raw" ]] || { echo "build-cloud-image: --format is qcow2 or raw" >&2; exit 2; }
+
+layer="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+host_problems() {
+  local p=()
+  [[ $(uname -s) == "Linux" ]] || p+=("the host is $(uname -s): the build needs Linux with KVM (Apple silicon runs aarch64 guests under Apple Virtualization, which upstream's QEMU harness does not drive)")
+  [[ -e /dev/kvm ]] || p+=("no /dev/kvm: QEMU without KVM is too slow for an install")
+  command -v "qemu-system-$arch" >/dev/null || p+=("no qemu-system-$arch")
+  command -v qemu-img >/dev/null || p+=("no qemu-img")
+  command -v ssh >/dev/null || p+=("no ssh")
+  [[ $(uname -m) == "$arch" || ( $(uname -m) == "arm64" && $arch == "aarch64" ) ]] || p+=("host arch $(uname -m) differs from --arch $arch (KVM runs the host's architecture only)")
+  printf '%s\n' "${p[@]}"
+}
+
+print_plan() {
+  cat <<PLAN
+build-cloud-image plan (arch $arch, format $format)
+  1. check inputs: the ISO's .sha256 beside it, the omarchy-iso checkout's commit recorded
+  2. upstream harness: $iso_repo/bin/omarchy-iso-test $iso --keep-running --port $port --no-preview
+     (installs unattended, unlocks, authorises its SSH key, runs the acceptance suite, keeps the VM up)
+  3. copy fabric/ over SSH; sudo fabric/install/fabric-layer.sh --enable; layer user drop-in for the harness user
+  4. Passwordless Login on (omarchy-security-passwordless-login __enable always), read back with --active;
+     the harness passphrase slot stays until the per-VM rekey step ships (fabric/docs/design.md floor S2: test VMs only)
+  5. sudo fabric-instance generalise; remove the build SSH key and shell history; lock the build password
+  6. poweroff; qemu-img convert the run overlay to one $format file in $out
+  7. write $out/SHA256SUMS and $out/image-build.json (layer commit, omarchy-iso commit, ISO sha256, artifact
+     sha256 and size): the release step turns it into image-manifest/1 and signs it by key name, never here
+PLAN
+}
+
+problems="$(host_problems)"
+if (( plan )); then
+  print_plan
+  if [[ -n $problems ]]; then
+    echo "host check: this host cannot build:"; sed 's/^/  - /' <<<"$problems"
+  else
+    echo "host check: ok"
+  fi
+  exit 0
+fi
+
+[[ -n $iso && -n $iso_repo && -n $out ]] || { echo "build-cloud-image: --iso, --iso-repo and --out are required" >&2; exit 2; }
+if [[ -n $problems ]]; then
+  echo "build-cloud-image: this host cannot build the image:" >&2
+  sed 's/^/  - /' <<<"$problems" >&2
+  exit 3
+fi
+[[ -f $iso && -f $iso.sha256 ]] || { echo "build-cloud-image: need $iso and $iso.sha256" >&2; exit 1; }
+(cd "$(dirname "$iso")" && sha256sum -c "$(basename "$iso").sha256" >/dev/null) || { echo "build-cloud-image: ISO checksum mismatch" >&2; exit 1; }
+[[ -x $iso_repo/bin/omarchy-iso-test ]] || { echo "build-cloud-image: $iso_repo is not an omarchy-iso checkout" >&2; exit 1; }
+[[ ! -e $out ]] || { echo "build-cloud-image: $out exists" >&2; exit 1; }
+mkdir -p "$out"
+
+base_dir="${OMARCHY_ISO_TEST_DIR:-$HOME/.cache/omarchy-iso-test}"
+key="$base_dir/id_ed25519"
+guest_user=omarchy
+ssh_vm() { ssh -i "$key" -p "$port" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR "$guest_user@127.0.0.1" "$@"; }
+
+echo "[2] upstream harness: install and keep the VM running"
+"$iso_repo/bin/omarchy-iso-test" "$iso" --keep-running --port "$port" --no-preview
+
+echo "[3] layer"
+tar -C "$layer/.." -cf - fabric | ssh_vm 'rm -rf /tmp/fabric-layer && mkdir /tmp/fabric-layer && tar -C /tmp/fabric-layer -xf -'
+ssh_vm 'sudo bash /tmp/fabric-layer/fabric/install/fabric-layer.sh --enable'
+ssh_vm "sudo mkdir -p /etc/systemd/system/fabric-instance-firstboot.service.d && printf '[Service]\nEnvironment=FABRIC_INSTANCE_USER=$guest_user\n' | sudo tee /etc/systemd/system/fabric-instance-firstboot.service.d/10-user.conf >/dev/null"
+
+echo "[4] boot with nobody at the console"
+# The harness passphrase is upstream's public test value; it is replaced here and must never open a shipped disk.
+ssh_vm 'printf "%s\0" omarchy | sudo omarchy-security-passwordless-login __enable always'
+ssh_vm 'sudo omarchy-security-passwordless-login --active'
+
+echo "[5] generalise"
+ssh_vm 'sudo fabric-instance generalise && sudo rm -rf /tmp/fabric-layer && rm -f ~/.bash_history && sudo passwd -l omarchy >/dev/null'
+ssh_vm 'sed -i "/omarchy-iso-test/d" ~/.ssh/authorized_keys; sudo systemctl poweroff' || true
+
+echo "[6] capture"
+run_disk="$(ls -td "$base_dir"/runs/*/run.qcow2 | head -n1)"
+qemu-img convert -O "$format" "$run_disk" "$out/omarchy-fabric-instance-$arch.$format"
+(cd "$out" && sha256sum ./*."$format" > SHA256SUMS)
+python3 -I - "$out" "$arch" "$format" "$(git -C "$layer/.." rev-parse HEAD)" "$(git -C "$iso_repo" rev-parse HEAD)" \
+  "$(cut -d' ' -f1 "$iso.sha256")" <<'PY'
+import hashlib, json, os, sys
+out, arch, fmt, layer_commit, iso_commit, iso_sha = sys.argv[1:7]
+art = [f for f in os.listdir(out) if f.endswith("." + fmt)][0]
+h = hashlib.sha256()
+with open(os.path.join(out, art), "rb") as fh:
+    for chunk in iter(lambda: fh.read(1 << 20), b""):
+        h.update(chunk)
+doc = {"schema": "image-build/1", "family": "omarchy-fabric-instance", "arch": arch,
+       "source": {"repo": "Noosmos/omarchy", "commit": layer_commit},
+       "builder": {"repo": "omacom/omarchy-iso", "commit": iso_commit, "iso_sha256": iso_sha},
+       "artifacts": [{"format": fmt, "file": art, "sha256": h.hexdigest(), "size": os.path.getsize(os.path.join(out, art))}],
+       "seed_schema": "fabric-node-seed/2", "secrets_in_image": "none", "test_only": True}
+json.dump(doc, open(os.path.join(out, "image-build.json"), "w"), indent=2)
+PY
+echo "build-cloud-image: wrote $out"

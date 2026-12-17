@@ -1,0 +1,20 @@
+[Unit]
+Description=Fabric instance first boot: seed, identity, agents, pairing, first beacon
+Documentation=file:///usr/share/doc/fabric-instance/README.md
+Wants=network-online.target
+After=network-online.target fabric-instance-cidata.service
+ConditionPathExists=!/var/lib/fabric-instance/steps/done
+
+[Service]
+# Type=simple, not oneshot: a oneshot in multi-user.target would hold the login screen while it waits for the person.
+Type=simple
+ExecStart=/usr/bin/fabric-instance firstboot --max-wait 900
+Restart=on-failure
+RestartSec=60s
+Nice=10
+IOSchedulingClass=idle
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

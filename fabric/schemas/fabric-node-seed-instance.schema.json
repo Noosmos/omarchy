@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://noosmos.com/schemas/fabric-node-seed/2/instance",
+  "title": "fabric-node-seed/2, role instance (the part this layer reads)",
+  "description": "What one machine needs to become a Fabric instance on first boot: the account door and its pinned key, for a cloud VM the order it was made for, the agents to install. The image holds no secret; a cloud seed holds one, the order's one-time provisioning secret, which travels only in the Provision header and is deleted from the machine once paired.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "role", "mode", "pairing"],
+  "properties": {
+    "schema": {"const": "fabric-node-seed/2"},
+    "role": {"const": "instance"},
+    "mode": {"enum": ["local", "cloud"]},
+    "pairing": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["platformUrl", "doorPublicKey"],
+      "properties": {
+        "platformUrl": {"type": "string", "pattern": "^(https://.+|http://(127\\.0\\.0\\.1|localhost|\\[::1\\])(:\\d+)?(/.*)?)$"},
+        "doorPublicKey": {"type": "string", "pattern": "^[A-Za-z0-9_-]{43}$", "description": "the door's Ed25519 public key, pinned: a grant signed by any other key is refused"},
+        "cloudId": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"},
+        "provisioningSecret": {"type": "string", "pattern": "^[A-Za-z0-9_-]{22,}$"},
+        "claimDeadline": {"type": "string", "pattern": "^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\dZ$"}
+      }
+    },
+    "hostname": {"type": "string", "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"},
+    "agents": {"type": "array", "uniqueItems": true, "items": {"type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$"}, "description": "Omarchy agent harness ids, installed with omarchy-install-ai-cli"},
+    "defaultAgent": {"type": "string"},
+    "ssh": {"type": "object", "additionalProperties": false, "properties": {"authorizedKeys": {"type": "array", "items": {"type": "string"}}}},
+    "notes": {"type": "string"}
+  },
+  "allOf": [
+    {"if": {"properties": {"mode": {"const": "cloud"}}}, "then": {"properties": {"pairing": {"required": ["cloudId", "provisioningSecret", "claimDeadline"]}}}},
+    {"if": {"properties": {"mode": {"const": "local"}}}, "then": {"properties": {"pairing": {"not": {"anyOf": [{"required": ["cloudId"]}, {"required": ["provisioningSecret"]}, {"required": ["claimDeadline"]}]}}}}}
+  ]
+}

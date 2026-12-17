@@ -1,0 +1,100 @@
+"""The account door's instance API as this machine calls it (everything is outbound from the machine).
+
+    POST {platform}/v1/instances/pairings                    pairing-request/1 (self-signed); cloud adds
+                                                             `Authorization: Provision <secret>`   -> 202 pending
+    GET  {platform}/v1/instances/pairings/{requestId}        call-signed   -> 202 pending | 200 pairing-grant/1
+                                                                             | 403 denied | 410 expired or consumed
+    POST {platform}/v1/instances/pairings/{requestId}/ack    call-signed   {grantId, localInstanceId, accepted}
+    POST {platform}/v1/instances/{instanceId}/beacons        call-signed, instance-beacon/1 (signed)
+                                                             -> {accepted, serverTime, desiredState, cadenceSeconds}
+
+A call after the request carries the `fabric-call/1` headers (device key id, time, nonce, signature over method, path,
+time, nonce and the body's SHA-256). A refusal comes back as 4xx with {"error": {"code", "message"}}.
+"""
+from __future__ import annotations
+
+import json
+import urllib.error
+import urllib.parse
+import urllib.request
+from typing import Optional, Tuple
+
+from .core import DeviceKey, LayerError, _door_url_ok
+
+USER_AGENT = "fabric-instance/0.2 (+omarchy)"
+
+
+class Door:
+    def __init__(self, url: str, key: Optional[DeviceKey] = None, timeout: float = 20.0):
+        if not _door_url_ok(url):
+            raise LayerError("door_url", "the door is https, or plain http on loopback only")
+        self.url = url.rstrip("/")
+        self.base_path = urllib.parse.urlsplit(self.url).path
+        self.key = key
+        self.timeout = timeout
+
+    def _call(self, method: str, path: str, body: Optional[dict] = None, *, signed_call: bool = True,
+              extra: Optional[dict] = None) -> Tuple[int, dict]:
+        data = b"" if body is None else json.dumps(body, separators=(",", ":")).encode("utf-8")
+        headers = {"Content-Type": "application/json", "User-Agent": USER_AGENT, "Accept": "application/json"}
+        if signed_call:
+            if self.key is None:
+                raise LayerError("no_key", "a signed call needs the device key")
+            headers.update(self.key.sign_call(method, self.base_path + path, data))
+        if extra:
+            headers.update(extra)
+        req = urllib.request.Request(self.url + path, data=data if body is not None else None, method=method,
+                                     headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8") or "{}")
+        except urllib.error.HTTPError as exc:
+            try:
+                payload = json.loads(exc.read().decode("utf-8") or "{}")
+            except ValueError:
+                payload = {}
+            finally:
+                exc.close()
+            return exc.code, payload
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            raise LayerError("door_unreachable", type(exc).__name__)
+
+    @staticmethod
+    def _refused(status: int, payload: dict) -> LayerError:
+        err = payload.get("error") or {}
+        return LayerError(str(err.get("code") or f"http_{status}"), str(err.get("message") or "refused"))
+
+    def request(self, msg: dict, provision_secret: Optional[str] = None) -> dict:
+        extra = {"Authorization": "Provision " + provision_secret} if provision_secret else None
+        status, payload = self._call("POST", "/v1/instances/pairings", msg, signed_call=False, extra=extra)
+        if status not in (200, 201, 202):
+            raise self._refused(status, payload)
+        return payload
+
+    def poll(self, request_id: str) -> dict:
+        status, payload = self._call("GET", "/v1/instances/pairings/" + urllib.parse.quote(request_id, safe=""))
+        if status == 200:
+            return {"state": "granted", "grant": payload}
+        if status == 202:
+            return {"state": "pending", "pollAfterSeconds": payload.get("pollAfterSeconds")}
+        if status == 429:
+            return {"state": "slow_down", "pollAfterSeconds": payload.get("pollAfterSeconds")}
+        if status == 403:
+            return {"state": "denied"}
+        if status == 410:
+            return {"state": "expired"}
+        raise self._refused(status, payload)
+
+    def ack(self, request_id: str, grant_id: str, local_instance_id: str, accepted: bool = True) -> dict:
+        status, payload = self._call("POST", f"/v1/instances/pairings/{urllib.parse.quote(request_id, safe='')}/ack",
+                                     {"grantId": grant_id, "localInstanceId": local_instance_id,
+                                      "accepted": accepted})
+        if status != 200:
+            raise self._refused(status, payload)
+        return payload
+
+    def beacon(self, instance_id: str, msg: dict) -> dict:
+        status, payload = self._call("POST", f"/v1/instances/{urllib.parse.quote(instance_id, safe='')}/beacons", msg)
+        if status != 200:
+            raise self._refused(status, payload)
+        return payload

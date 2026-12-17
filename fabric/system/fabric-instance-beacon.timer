@@ -1,0 +1,11 @@
+[Unit]
+Description=Fabric instance: health beacon on its cadence
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+RandomizedDelaySec=20s
+Persistent=true
+
+[Install]
+WantedBy=timers.target

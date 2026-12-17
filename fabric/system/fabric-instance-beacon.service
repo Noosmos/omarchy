@@ -1,0 +1,16 @@
+[Unit]
+Description=Fabric instance: one signed health beacon to the account door
+After=network-online.target
+ConditionPathExists=/var/lib/fabric-instance/instance.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/fabric-instance beacon
+Nice=10
+IOSchedulingClass=idle
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/fabric-instance
+PrivateTmp=yes
