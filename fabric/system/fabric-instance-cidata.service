@@ -7,9 +7,11 @@ Before=fabric-instance-firstboot.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/usr/bin/mkdir -p /run/fabric-instance/cidata
-ExecStart=/usr/bin/mount -o ro,nosuid,nodev,noexec /dev/disk/by-label/cidata /run/fabric-instance/cidata
-ExecStop=/usr/bin/umount /run/fabric-instance/cidata
+# Under a 0700 folder: the seed may hold a provisioning secret, and no local user reads it before the claim.
+ExecStart=/usr/bin/mkdir -p -m 0700 /run/fabric-instance/private
+ExecStart=/usr/bin/mkdir -p /run/fabric-instance/private/cidata
+ExecStart=/usr/bin/mount -o ro,nosuid,nodev,noexec /dev/disk/by-label/cidata /run/fabric-instance/private/cidata
+ExecStop=/usr/bin/umount /run/fabric-instance/private/cidata
 
 [Install]
 WantedBy=multi-user.target

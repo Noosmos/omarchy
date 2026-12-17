@@ -124,7 +124,7 @@ class Paths:
         extra = os.environ.get("FABRIC_INSTANCE_SEED_DIRS")
         if extra:
             return [Path(p) for p in extra.split(os.pathsep) if p]
-        return [self._p("/run/fabric-instance/cidata")]
+        return [self._p("/run/fabric-instance/private/cidata")]
 
 
 # ---------------------------------------------------------------- encoding and signatures

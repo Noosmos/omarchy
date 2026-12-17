@@ -199,12 +199,16 @@ class PairingFlowTest(unittest.TestCase):
             cad = (self.r.root / "etc/systemd/system/fabric-instance-beacon.timer.d/10-cadence.conf").read_text()
             self.assertIn("OnUnitActiveSec=120s", cad)
 
-    def test_local_without_consent_refuses_and_asks_again(self):
+    def test_local_without_consent_waits_and_a_refusal_asks_again(self):
         with FakeDoor() as door:
             self.r.put_seed(seed_for(door))
             fb(self.r).run()
             door.confirm(read_json(self.r.paths.pending)["userCode"])
-            out = fb(self.r).run()  # no consent file and no person: the binding is refused, nothing is recorded
+            out = fb(self.r).run()  # no consent yet: the unit waits, it never refuses for the person
+            self.assertEqual(out["code"], "consent_pending")
+            self.assertIsNotNone(read_json(self.r.paths.pending))
+            self.assertEqual([r.get("acks", 0) for r in door.requests.values()], [0])
+            out = fb(self.r, consent=lambda g: False).run()  # the person said no at the prompt
             self.assertEqual(out["code"], "consent_refused")
             self.assertIsNone(read_json(self.r.paths.instance))
             self.assertIsNone(read_json(self.r.paths.pending))
@@ -293,8 +297,10 @@ class PairingFlowTest(unittest.TestCase):
             fb(self.r, runner=runner).run()
             # the package as root, named by Omarchy's own installer; never Omarchy's per-user scripts as root
             self.assertIn(["/usr/bin/omarchy-install-ai-cli", "--package", "claude"], runner.calls)
-            self.assertIn(["pacman", "-S", "--noconfirm", "--needed", "--", "claude-code"], runner.calls)
-            self.assertIn(["pacman", "-S", "--noconfirm", "--needed", "--", "openai-codex"], runner.calls)
+            # one transaction with fresh package lists
+            self.assertIn(["pacman", "-Syu", "--noconfirm", "--needed", "--", "claude-code", "openai-codex"],
+                          runner.calls)
+            self.assertEqual(read_json(self.r.paths.state / "agents.json")["installed"], ["claude", "codex"])
             self.assertFalse([c for c in runner.calls if c[0] == "/usr/bin/omarchy-install-ai-cli" and len(c) == 2])
             ak = self.r.root / "home/fabric/.ssh/authorized_keys"
             self.assertEqual(stat.S_IMODE(ak.stat().st_mode), 0o600)
@@ -1075,3 +1081,81 @@ class ThirdReviewTest(unittest.TestCase):
             self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
             self.assertIn("generalise", p.stderr)
             self.assertFalse(self.r.paths.etc_seed.exists())
+
+
+class FourthReviewTest(unittest.TestCase):
+    def setUp(self):
+        self.r = Root()
+
+    def tearDown(self):
+        self.r.close()
+
+    def test_a_proxy_page_on_403_or_410_is_not_the_doors_answer(self):
+        import http.server
+        import threading
+        from fabric_instance.door import Door
+
+        class H(http.server.BaseHTTPRequestHandler):
+            status = 403
+
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                body = b"<html>blocked</html>"
+                self.send_response(H.status)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            key = DeviceKey.load_or_create(self.r.paths.device_key, self.r.paths.kem_key)
+            for status in (403, 410):
+                H.status = status
+                with self.assertRaises(LayerError) as cm:
+                    Door(f"http://127.0.0.1:{srv.server_address[1]}", key).poll("01MA1FCD0R4ZS26KRQ0000000A")
+                self.assertEqual(cm.exception.code, "door_unreachable", status)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_an_address_mismatch_keeps_the_cloud_claim(self):
+        with FakeDoor() as door:
+            seed = seed_for(door, "cloud", secret=new_secret())
+            self.r.put_seed(seed)
+            door.fail_next = {"request": 403}
+            door.fail_body = {"error": {"code": "forbidden", "message": "address_mismatch: not the VM's address"}}
+            fb(self.r).run()
+            self.assertIsNone(read_json(self.r.paths.state / "pairing-failed.json"))
+            self.assertIn("provisioningSecret", read_json(self.r.paths.seed_copy)["pairing"])
+            fb(self.r).run()
+            door.confirm_cloud(seed["pairing"]["cloudId"])
+            self.assertEqual(fb(self.r).run()["state"], "done")
+
+    def test_one_first_boot_at_a_time(self):
+        import fcntl
+        self.r.paths.state.mkdir(parents=True, exist_ok=True)
+        with open(self.r.paths.state / "firstboot.lock", "a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            out = fb(self.r).run()
+        self.assertEqual(out["code"], "busy")
+        self.assertFalse(self.r.paths.device_key.exists(), "nothing ran while another run held the lock")
+
+    def test_the_unit_stops_retrying_a_claim_refused_for_good(self):
+        unit = (LAYER / "system/fabric-instance-firstboot.service").read_text()
+        self.assertIn("RestartPreventExitStatus=65", unit)
+        with FakeDoor() as door:
+            seed = seed_for(door, "cloud", secret=new_secret())
+            seed["pairing"]["provisioningSecret"] = new_secret()
+            self.r.put_seed(seed)
+            p = subprocess.run([str(LAYER / "bin/fabric-instance"), "--root", str(self.r.root), "firstboot",
+                                "--max-wait", "0"], capture_output=True, text=True,
+                               env=dict(os.environ, FABRIC_INSTANCE_SEED_DIRS=str(self.r.media)))
+            self.assertEqual(p.returncode, 65, p.stdout + p.stderr)
+
+    def test_cidata_is_mounted_under_the_private_folder(self):
+        unit = (LAYER / "system/fabric-instance-cidata.service").read_text()
+        self.assertIn("mkdir -p -m 0700 /run/fabric-instance/private", unit)
+        self.assertIn("/run/fabric-instance/private/cidata", unit)

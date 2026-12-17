@@ -101,10 +101,15 @@ class Door:
             return {"state": "pending", "pollAfterSeconds": payload.get("pollAfterSeconds")}
         if status == 429:
             return {"state": "slow_down", "pollAfterSeconds": payload.get("pollAfterSeconds")}
-        if status == 403:
+        # A 403 or 410 is the door's answer only with the door's own JSON; a proxy's or firewall's page is not
+        code = str((payload.get("error") or {}).get("code") if isinstance(payload.get("error"), dict)
+                   else payload.get("state") or "")
+        if status == 403 and code in ("denied", "forbidden"):
             return {"state": "denied"}
-        if status == 410:
+        if status == 410 and code in ("gone", "expired", "consumed", "burnt", "contested"):
             return {"state": "expired"}
+        if status in (403, 410):
+            raise LayerError("door_unreachable", f"http {status} without the door's answer")
         raise self._refused(status, payload)
 
     def ack(self, request_id: str, msg: dict) -> dict:

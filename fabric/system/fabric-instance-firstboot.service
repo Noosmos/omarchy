@@ -10,6 +10,8 @@ ConditionPathExists=!/var/lib/fabric-instance/steps/done
 Type=simple
 ExecStart=/usr/bin/fabric-instance firstboot --max-wait 900
 Restart=on-failure
+# 65: a cloud claim refused for good; retrying could not help and would only fill the journal
+RestartPreventExitStatus=65
 RestartSec=60s
 Nice=10
 IOSchedulingClass=idle

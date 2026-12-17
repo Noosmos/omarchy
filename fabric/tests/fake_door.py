@@ -39,6 +39,7 @@ class FakeDoor:
         self.used_keys = set()      # a device key is used for one pairing only (the contract's door rule)
         self.drop_reply = set()     # "request" / "ack": process the call, then hang up without an answer
         self.fail_next = {}         # "request" / "ack" -> an HTTP status answered once, before the call is processed
+        self.fail_body = None       # the JSON body of that one answer
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
@@ -172,9 +173,12 @@ class FakeDoor:
                     "ack" if len(parts) == 5 and parts[4] == "ack" else None
                 if kind in door.fail_next:
                     status = door.fail_next.pop(kind)
+                    body = json.dumps(door.fail_body).encode() if door.fail_body else b""
+                    door.fail_body = None
                     self.send_response(status)
-                    self.send_header("Content-Length", "0")
+                    self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
+                    self.wfile.write(body)
                     return None
                 if parts == ["v1", "instances", "pairings"]:
                     pub_b64 = (msg.get("deviceKey") or {}).get("publicKey", "")

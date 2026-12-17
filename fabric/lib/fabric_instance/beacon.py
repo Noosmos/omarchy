@@ -67,7 +67,11 @@ def checks(paths: Paths, mounted: Callable[[str], bool] = os.path.ismount) -> di
         # the record says how first boot left it; after a reboot whose TPM2 unlock failed (`nofail` hides it) the state
         # folder is a plain folder on the shared root, so the volume must also be mounted now
         out["disk-encrypted"] = dv.get("state") == "encrypted" and mounted(str(paths.state / "data"))
-    out["firstboot-done"] = (paths.steps / "beacon").exists() or (paths.steps / "done").exists()
+    # the first beacon goes out from first boot's own beacon step, after pairing
+    out["firstboot-done"] = (paths.steps / "pair").exists() or (paths.steps / "done").exists()
+    agents = read_json(paths.state / "agents.json")
+    if agents is not None:
+        out["agents-installed"] = not agents.get("failed")
     return out
 
 

@@ -7,6 +7,7 @@ is present, so the same layer works on a desktop install, a server edition and a
 from __future__ import annotations
 
 import datetime as _dt
+import fcntl
 import hashlib
 import json
 import os
@@ -103,7 +104,7 @@ class Firstboot:
         """An unattended local consent the person placed: good for one binding only, so it is used up here."""
         f = self.paths.state / "consent"
         if not f.exists():
-            return False
+            return None  # not answered yet: the unit keeps waiting, it never refuses for the person
         f.unlink()
         return True
 
@@ -135,8 +136,9 @@ class Firstboot:
         label = self.paths.root / "dev/disk/by-label/cidata"
         if src is None and label.exists() and str(self.paths.root) == "/":
             # the seed drive appeared after the cidata unit's one-time check: mount it now, read-only
-            target = self.paths.run_dir / "cidata"
+            target = self.paths.run_dir / "private" / "cidata"
             target.mkdir(parents=True, exist_ok=True)
+            os.chmod(target.parent, 0o700)
             self.runner.run(["mount", "-o", "ro,nosuid,nodev,noexec", str(label), str(target)], check=False)
             src = locate_seed(self.paths)
         if src is None:
@@ -329,19 +331,36 @@ class Firstboot:
         as_user = ["runuser", "-u", user, "--", "env", f"HOME={home}", f"USER={user}", f"OMARCHY_PATH={omarchy_path}",
                    "PATH=/usr/local/bin:/usr/bin:/bin"]
         failed = []
+        packages = {}
         for a in agents:
-            package = self.runner.output([tool, "--package", a]).strip()
-            if not package or self.runner.run(["pacman", "-S", "--noconfirm", "--needed", "--", package],
-                                              check=False) != 0:
+            if self.runner.which("omarchy-agent-cpu-supported") and \
+                    self.runner.run(["omarchy-agent-cpu-supported", a], check=False) != 0:
                 failed.append(a)
                 continue
+            package = self.runner.output([tool, "--package", a]).strip()
+            if package:
+                packages[a] = package
+            else:
+                failed.append(a)
+        # One transaction with fresh package lists (a clone may boot long after its image was made; Arch never
+        # installs from stale lists without the upgrade that goes with them).
+        if packages and self.runner.run(["pacman", "-Syu", "--noconfirm", "--needed", "--", *packages.values()],
+                                        check=False) != 0:
+            failed.extend(packages)
+            packages = {}
+        for a in packages:
             if has_user:
-                for cmd in (["omarchy-agent-account-dispatch", a], ["omarchy-agent-launcher", a],
-                            ["omarchy-agent-instructions", a]):
+                for cmd in (["omarchy-agent-account-dispatch", a], ["omarchy-agent-integrate-herdr", a],
+                            ["omarchy-agent-launcher", a], ["omarchy-agent-instructions", a]):
                     if self.runner.which(cmd[0]):
                         self.runner.run(as_user + cmd, check=False)
+        default = self.seed.get("defaultAgent")
+        if has_user and default in packages and self.runner.which("omarchy-default-agent"):
+            self.runner.run(as_user + ["omarchy-default-agent", default], check=False)
+        rec = self.paths.state / "agents.json"
+        write_json(rec, {"installed": sorted(packages), "failed": sorted(set(failed)), "at": iso(self.now())})
         if failed:
-            self.log("agents", "partial", "failed: " + ",".join(failed))
+            self.log("agents", "partial", "failed: " + ",".join(sorted(set(failed))))
         if not has_user:
             self.log("agents", "partial", "per-user setup skipped: no such user")
 
@@ -392,6 +411,21 @@ class Firstboot:
 
     # -- the run
     def run(self) -> dict:
+        """One run at a time: `fabric-instance pair` and the unit share the keys and the pending pairing."""
+        self.paths.state.mkdir(parents=True, exist_ok=True)
+        lock = open(self.paths.state / "firstboot.lock", "a")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            lock.close()
+            return {"state": "failed", "at_step": None, "code": "busy", "steps": {}}
+        try:
+            return self._run()
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            lock.close()
+
+    def _run(self) -> dict:
         results = {}
         if self.done("done"):
             return {"state": "done", "steps": {s: "done" for s in STEPS}}

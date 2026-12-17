@@ -75,7 +75,9 @@ def _rotate_keys(paths: Paths, seed: dict) -> None:
 # another address, or the pairing was denied or expired): recorded, and the provisioning secret is never sent again;
 # the platform makes a replacement cloud with a new seed. Anything else (an unreachable or failing door, a lost
 # request, a code collision) is retried with the secret kept.
-CLOUD_FINAL = {"unauthorised", "gone", "forbidden", "replay", "claim_contested", "pairing_denied", "pairing_expired",
+# A 403 address_mismatch is not here: it pins nothing (DESIGN-H12 6.6), and a replacement cloud's address may reach
+# the door after the VM's first request; the door's window (30 minutes, then `gone`) ends the retries.
+CLOUD_FINAL = {"unauthorised", "gone", "replay", "claim_contested", "pairing_denied", "pairing_expired",
                "grant_expired", "ack_gone", "ack_expired"}
 CLOUD_FAILED = "pairing-failed.json"
 # After an ack is recorded the door may already hold it: only an explicit answer that the grant is gone starts over.
@@ -119,7 +121,7 @@ def start(paths: Paths, seed: dict, door: Door, key: DeviceKey, now: Optional[_d
         body["cloud"] = {"cloudId": seed["pairing"]["cloudId"]}
     # Every nonce this key sent is kept: the door may answer a retry with the request it already holds ("existing"),
     # whose grant echoes the first nonce.
-    nonces = [n for n in ((read_json(paths.state / "sent-nonces.json") or {}).get(b64url(key.public)) or [])][-8:]
+    nonces = [n for n in ((read_json(paths.state / "sent-nonces.json") or {}).get(b64url(key.public)) or [])][-63:]
     write_json(paths.state / "sent-nonces.json", {b64url(key.public): nonces + [nonce]})
     pending = {"requestId": body["requestId"], "nonce": nonce, "mode": seed["mode"],
                "userCode": user_code(key.public, nonce), "fingerprint": key.fingerprint,
@@ -152,11 +154,12 @@ def show_code(paths: Paths, pending: dict) -> None:
                 f"(code {pending['userCode']}, device {pending['fingerprint']})\n")
     else:
         text = (f"Fabric: to pair this machine open {pending['confirmAt']} and enter code {pending['userCode']} "
-                f"(device {pending['fingerprint']})\n")
+                f"(device {pending['fingerprint']}), then accept here: sudo fabric-instance consent\n")
     for path in (paths.issue, paths.run_dir / "pairing.txt"):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
         os.chmod(path, 0o644)  # the person's desktop and getty read it; the unit's umask is 0077
+    os.chmod(paths.run_dir, 0o755)  # the folder too; secrets live only in its 0700 `private` folder
 
 
 def clear_code(paths: Paths) -> None:
@@ -231,7 +234,10 @@ def finish(paths: Paths, seed: dict, door: Door, key: DeviceKey, *, sleep: Calla
         if exc.code == "grant_expired":  # the door answers this request with nothing else now: start over
             _abandon(paths, seed, "grant_expired")
         raise
-    accepted = seed["mode"] == "cloud" or bool(consent(grant))
+    answer = True if seed["mode"] == "cloud" else consent(grant)
+    if answer is None:  # nobody has answered at the machine yet: no ack, the grant stays at the door until it expires
+        raise LayerError("consent_pending", "the binding waits for the person at this machine: fabric-instance consent")
+    accepted = bool(answer)
     if parse_iso(grant["expiresAt"]) <= now():  # the person took longer than the grant lives
         _abandon(paths, seed, "grant_expired")
         raise LayerError("grant_expired", "the grant expired before it was accepted; the next run asks again")

@@ -3,11 +3,13 @@
     fabric-instance seed-check <file>        validate a fabric-node-seed/2 of role instance (prints problems, never values)
     fabric-instance firstboot [--max-wait S] run or resume the first-boot steps (the systemd unit runs this)
     fabric-instance pair --seed <file>       pair this machine now, at its keyboard (local mode: asks consent)
+    fabric-instance consent                  accept the next pairing grant for this machine, once (local mode)
     fabric-instance beacon                   send one signed health beacon (the timer runs this)
     fabric-instance status [--json]          the steps, the pairing code if one is waiting, the instance id
     fabric-instance generalise               mark a build VM's disk as a generic image before it is captured
 
-Exit codes: 0 done, 1 refused or failed (the code is printed), 2 usage, 75 waiting for the person (retry later).
+Exit codes: 0 done, 1 refused or failed (the code is printed), 2 usage, 65 a cloud claim refused for good,
+75 waiting (for the person, the door or another run; retry later).
 """
 from __future__ import annotations
 
@@ -23,6 +25,7 @@ from .core import LAYER_VERSION, DeviceKey, LayerError, Paths, load_seed, read_j
 from .firstboot import STEPS, Firstboot
 
 EX_TEMPFAIL = 75
+EX_FINAL = 65
 
 
 def _status(paths: Paths) -> dict:
@@ -52,6 +55,7 @@ def main(argv=None) -> int:
     st = sub.add_parser("status")
     st.add_argument("--json", action="store_true")
     sub.add_parser("generalise")
+    sub.add_parser("consent")
     a = ap.parse_args(argv)
     paths = Paths(a.root)
     try:
@@ -71,7 +75,15 @@ def main(argv=None) -> int:
             print(json.dumps(out, sort_keys=True))
             if out["state"] == "done":
                 return 0
-            return EX_TEMPFAIL if out.get("code") in ("pairing_timeout", "door_unreachable") else 1
+            if out.get("code") == "cloud_claim_failed":
+                return EX_FINAL  # the unit does not restart on this one (RestartPreventExitStatus)
+            return EX_TEMPFAIL if out.get("code") in ("pairing_timeout", "door_unreachable", "consent_pending",
+                                                      "busy") else 1
+        if a.cmd == "consent":
+            paths.state.mkdir(parents=True, exist_ok=True)
+            write_json(paths.state / "consent", {"by": "the person at this machine"})
+            print("consent recorded: the next pairing grant for this machine is accepted once")
+            return 0
         if a.cmd == "pair":
             doc = load_seed(a.seed)
             if (paths.steps / "seed").exists():
@@ -98,7 +110,8 @@ def main(argv=None) -> int:
             if out["state"] != "done" and p:
                 print(f"Enter code {p['userCode']} at {p['confirmAt']} (device {p['fingerprint']}), then run again.")
             print(json.dumps(out, sort_keys=True))
-            return 0 if out["state"] == "done" else (EX_TEMPFAIL if out.get("code") == "pairing_timeout" else 1)
+            return 0 if out["state"] == "done" else (EX_TEMPFAIL if out.get("code") in ("pairing_timeout", "busy")
+                                                      else 1)
         if a.cmd == "beacon":
             out = beacon_mod.send(paths, DeviceKey.load_or_create(paths.device_key, paths.kem_key))
             if out.get("cadenceChanged") and str(paths.root) == "/" and shutil.which("systemctl"):

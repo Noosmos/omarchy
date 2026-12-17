@@ -29,7 +29,7 @@ Every Fabric file lives under `fabric/`, so upstream Omarchy merges into this fo
 | Path | What it is |
 | --- | --- |
 | `lib/fabric_instance/` | the layer (Python standard library only): seed checks, the device keys (Ed25519 per RFC 8032 and X25519 per RFC 7748, pure Python), the pairing client, the signed beacon, the resumable first boot (identity, seed, an early pairing request for a cloud VM, encrypted data volume, hostname, SSH, agents installed by Omarchy and set up as the instance user, pairing, beacon) |
-| `bin/fabric-instance` | the command: `seed-check`, `pair`, `firstboot`, `beacon`, `status`, `generalise` |
+| `bin/fabric-instance` | the command: `seed-check`, `pair`, `consent`, `firstboot`, `beacon`, `status`, `generalise` |
 | `system/` | `fabric-instance-cidata.service` (mounts a seed drive read-only), `fabric-instance-firstboot.service`, `fabric-instance-beacon.service` and `.timer` |
 | `install/fabric-layer.sh` | installs the layer into `/` or an image build's target root; idempotent |
 | `build/make-seed-drive.sh` | writes a `cidata` seed drive for one machine |
@@ -77,6 +77,9 @@ folder) as soon as it is paired. A copy the machine cannot delete may remain whe
 `cidata` drive, the metadata service's user data); it is worthless after the claim, because the secret is single use.
 The door key is pinned by the seed: a grant signed by any other key is refused, and no door call follows a redirect.
 
+A local machine binds only when the person at it accepts: at the `pair` prompt, or with `sudo fabric-instance consent`
+(good for one binding) while the first-boot unit waits; the unit never refuses for them.
+
 A pairing survives lost answers: the request is recorded before it is sent (a lost answer is resumed by polling the
 same request), the grant and the ack are recorded before the ack (a lost ack answer is repeated, and the door answers
 a repeated ack with its first result), and a local pairing that ends without an instance asks again with new device
@@ -90,8 +93,8 @@ keys, because the door uses a device key for one pairing only. A cloud VM keeps 
 | 2 | derives the code: 40 bits of SHA-256(`fabric-pair-code/1`, 0x00, key, nonce) in Crockford base32, `XXXX-XXXX`; shows it with the key fingerprint on the login screen | derives the same code, so a relay that swaps the key changes the code |
 | 3 | polls with `fabric-call/1` signed headers at the door's pace | the person confirms: types the code (local) or presses confirm on the order (cloud) |
 | 4 | gets `pairing-grant/1`; checks the pinned door signature, the request, key, key id and nonce echoes, `oneTime`, a lifetime of at most 900 s (local) or 24 hours (cloud), no sealed items yet, the mode | |
-| 5 | local mode: asks the person at the machine to accept the binding (`fabric-instance pair`, or a `consent` file placed by them); acknowledges once | marks the grant consumed; a second read answers 410 |
-| 6 | sends `instance-beacon/1` (counts and slugs only) on the grant's cadence | answers the desired state and cadence: pause, read-only and delete reach the machine this way |
+| 5 | local mode: asks the person at the machine to accept the binding (`fabric-instance pair`, or `fabric-instance consent`); with no answer yet it waits; acknowledges once | marks the grant consumed; a second read answers 410 |
+| 6 | sends `instance-beacon/1` (counts and slugs only) on the grant's cadence; follows the cadence; records the desired state (acting on pause, read-only and delete on the machine is not built yet) | answers the desired state and cadence |
 
 ## Run the tests
 
