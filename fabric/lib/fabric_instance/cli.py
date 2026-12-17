@@ -32,6 +32,39 @@ EX_FINAL = 65
 WAITING = ("pairing_timeout", "door_unreachable", "consent_pending", "busy")  # exit 75: retry later
 
 
+def pending_mode(paths: Paths) -> str:
+    return str((read_json(paths.pending) or {}).get("mode") or "")
+
+
+def _reset(paths: Paths) -> int:
+    """Forget an unfinished pairing and its seed; `reset` runs it under the first-boot lock."""
+    if read_json(paths.instance):
+        print("reset: this machine is paired; nothing changed", file=sys.stderr)
+        return 1
+    if (read_json(paths.seed_copy) or {}).get("mode") == "cloud":
+        # its key is pinned by the order: a new key would contest the order and fail it for good
+        print("reset: this is a cloud VM waiting for its order; nothing changed", file=sys.stderr)
+        return 1
+    from .pairing import clear_code
+    # only the layer's own pairing state and what the old seed brought (its SSH keys, its agent record): the
+    # next `pair` or first boot reads a seed and applies it anew
+    _remove_seed_ssh_keys(paths)
+    if (paths.state / "agents.json").exists():
+        (paths.state / "agents.json").unlink()
+    for f in (paths.pending, paths.seed_copy, paths.state / "grant.json", paths.state / "consent",
+              paths.state / "pairing-failed.json", paths.state / "sent-nonces.json", paths.device_key,
+              paths.kem_key, paths.etc_seed, paths.pending.with_name(paths.pending.name + ".corrupt")):
+        if f.exists():
+            f.unlink()
+    if paths.steps.exists():
+        for f in paths.steps.iterdir():
+            if f.name in ("seed", "hostname", "request", "pair", "ssh", "agents", "beacon", "done"):
+                f.unlink()
+    clear_code(paths)
+    print("reset: the unfinished pairing and its seed are forgotten")
+    return 0
+
+
 def _remove_seed_ssh_keys(paths: Paths) -> None:
     """The SSH keys a seed added (and only those; the machine's own users' keys stay)."""
     added = read_json(paths.state / "ssh-keys-added.json") or {}
@@ -53,6 +86,7 @@ def _status(paths: Paths) -> dict:
             "steps": {s: (paths.steps / s).exists() for s in STEPS},
             "instanceId": local.get("instanceId"), "paired": bool(local), "state": local.get("state"),
             "pairing": ({"userCode": pending.get("userCode"), "fingerprint": pending.get("fingerprint"),
+                         "sent": bool(pending.get("sent")),
                          "confirmAt": pending.get("confirmAt"), "expiresAt": pending.get("expiresAt"),
                          "offer": pending.get("offer")}
                         if pending else None),
@@ -142,10 +176,18 @@ def main(argv=None) -> int:
                     return 1
             else:
                 write_json(paths.etc_seed, doc)
-            # the person this runs for: their SSH keys and agents, also when the first-boot unit finishes it later
+            # the person this runs for (who ran sudo, and a user this machine has): their SSH keys and agents, also
+            # when the first-boot unit finishes it later; root without sudo records nobody
             import os as _os
-            user = _os.environ.get("FABRIC_INSTANCE_USER")
-            if user and user != "root":
+            import pwd as _pwd
+            user = _os.environ.get("SUDO_USER") or ""
+            known = True
+            if user and str(paths.root) == "/":
+                try:
+                    _pwd.getpwnam(user)
+                except KeyError:
+                    known = False
+            if user and user != "root" and known:
                 paths.state.mkdir(parents=True, exist_ok=True)
                 write_json(paths.state / "instance-user.json", {"user": user})
 
@@ -202,37 +244,29 @@ def main(argv=None) -> int:
                     print(f"pairing code {pr['userCode']} was entered for {account_text(o)}, instance "
                           f"{printable(o.get('instance'))}; accept it with: sudo fabric-instance consent --account "
                           f"{printable(o.get('owner') or o.get('subject'))}")
-                elif pr and pr.get("userCode"):
+                elif pr and pr.get("userCode") and (pending_mode(paths) == "cloud"):
+                    print(f"pairing code {pr['userCode']} (device {pr['fingerprint']}): confirm the machine on its "
+                          f"order at {pr['confirmAt']}")
+                elif pr and pr.get("userCode") and pr.get("sent"):
                     print(f"pairing code {pr['userCode']} (device {pr['fingerprint']}): enter it at {pr['confirmAt']}")
                 elif pr:
                     print(f"pairing waits for the door (device {pr['fingerprint']})")
             return 0
         if a.cmd == "reset":
-            if read_json(paths.instance):
-                print("reset: this machine is paired; nothing changed", file=sys.stderr)
-                return 1
-            if (read_json(paths.seed_copy) or {}).get("mode") == "cloud":
-                # its key is pinned by the order: a new key would contest the order and fail it for good
-                print("reset: this is a cloud VM waiting for its order; nothing changed", file=sys.stderr)
-                return 1
-            from .pairing import clear_code
-            # only the layer's own pairing state and what the old seed brought (its SSH keys, its agent record): the
-            # next `pair` or first boot reads a seed and applies it anew
-            _remove_seed_ssh_keys(paths)
-            if (paths.state / "agents.json").exists():
-                (paths.state / "agents.json").unlink()
-            for f in (paths.pending, paths.seed_copy, paths.state / "grant.json", paths.state / "consent",
-                      paths.state / "pairing-failed.json", paths.state / "sent-nonces.json", paths.device_key,
-                      paths.kem_key, paths.etc_seed, paths.pending.with_name(paths.pending.name + ".corrupt")):
-                if f.exists():
-                    f.unlink()
-            if paths.steps.exists():
-                for f in paths.steps.iterdir():
-                    if f.name in ("seed", "hostname", "request", "pair", "ssh", "agents", "beacon", "done"):
-                        f.unlink()
-            clear_code(paths)
-            print("reset: the unfinished pairing and its seed are forgotten")
-            return 0
+            import fcntl
+            paths.state.mkdir(parents=True, exist_ok=True)
+            lock = open(paths.state / "firstboot.lock", "a")  # the same lock as first boot and `pair`
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                lock.close()
+                print("reset: a first boot or `pair` is running; stop it first, nothing changed", file=sys.stderr)
+                return EX_TEMPFAIL
+            try:
+                return _reset(paths)
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                lock.close()
         if a.cmd == "generalise":
             paths.state.mkdir(parents=True, exist_ok=True)
             # The seed's SSH keys this build VM was given leave with it (only those; the image's own users stay).
@@ -242,6 +276,7 @@ def main(argv=None) -> int:
                       paths.state / "machine-salt", paths.state / "sent-nonces.json",
                       paths.state / "ssh-keys-added.json", paths.state / "pairing-failed.json", paths.etc_seed,
                       paths.state / "agents.json", paths.pending.with_name(paths.pending.name + ".corrupt"),
+                      paths.state / "instance-user.json",
                       paths.journal, paths.issue,
                       paths.root / "var/lib/fabric-data.img"):
                 if f.exists():

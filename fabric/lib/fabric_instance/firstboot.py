@@ -308,10 +308,11 @@ class Firstboot:
                  "fstab": "/dev/mapper/fabric-data /var/lib/fabric-instance/data btrfs noatime,compress=zstd:1,nofail 0 0"}
         for name, line in lines.items():
             f = etc / name
-            have = f.read_text(encoding="utf-8").splitlines() if f.exists() else []
-            if line not in have:
-                with open(f, "a", encoding="utf-8") as fh:
-                    fh.write(line + "\n")
+            have = f.read_text(encoding="utf-8").splitlines(keepends=True) if f.exists() else []
+            # one fabric-data line: a run cut after writing it and before `encrypted` formats again (a new UUID)
+            keep = [ln for ln in have if not ln.split() or ln.split()[0] not in ("fabric-data", "/dev/mapper/fabric-data")]
+            if keep + [line + "\n"] != have:
+                f.write_text("".join(keep) + line + "\n", encoding="utf-8")
         mount.mkdir(parents=True, exist_ok=True)
         os.chmod(mount, 0o700)
         self.runner.run(["mount", "/var/lib/fabric-instance/data"], check=False)
@@ -563,6 +564,11 @@ class Firstboot:
                 self.log(step, "failed", exc.code)
                 results[step] = "failed:" + exc.code
                 return {"state": "failed", "at_step": step, "code": exc.code, "steps": results}
+            except OSError as exc:  # a file or folder the step needs: a named failure, never a traceback
+                code = "os_error:" + (type(exc).__name__)
+                self.log(step, "failed", code)
+                results[step] = "failed:" + code
+                return {"state": "failed", "at_step": step, "code": code, "steps": results}
             self.mark(step)
             self.log(step, "done")
             results[step] = "done"

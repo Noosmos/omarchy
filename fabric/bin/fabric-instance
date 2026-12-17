@@ -10,5 +10,5 @@ if [[ ! -d $lib/fabric_instance ]]; then
 fi
 exec /usr/bin/env -i PATH="/usr/local/sbin:/usr/local/bin:/usr/bin:/usr/sbin:/bin:/sbin" \
   FABRIC_INSTANCE_ROOT="${FABRIC_INSTANCE_ROOT:-}" FABRIC_INSTANCE_SEED_DIRS="${FABRIC_INSTANCE_SEED_DIRS:-}" \
-  FABRIC_INSTANCE_USER="${FABRIC_INSTANCE_USER:-${SUDO_USER:-fabric}}" \
+  FABRIC_INSTANCE_USER="${FABRIC_INSTANCE_USER:-${SUDO_USER:-fabric}}" SUDO_USER="${SUDO_USER:-}" \
   python3 -I -c 'import sys; sys.path.insert(0, sys.argv.pop(1)); from fabric_instance.cli import main; sys.exit(main())' "$lib" "$@"

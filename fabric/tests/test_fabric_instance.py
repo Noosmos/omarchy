@@ -2111,3 +2111,96 @@ class TenthRoundTest(unittest.TestCase):
             door.confirm(read_json(self.r.paths.pending)["userCode"])
             self.assertEqual(fb(self.r).run()["code"], "grant_invalid")
 
+
+class EleventhRoundTest(unittest.TestCase):
+    """Independent review round 11 at 09934d80 (PASS WITH FINDINGS, nothing blocking)."""
+
+    def setUp(self):
+        self.r = Root()
+
+    def tearDown(self):
+        self.r.close()
+
+    def cli(self, *args, stdin=None, env=None):
+        e = dict(os.environ, FABRIC_INSTANCE_SEED_DIRS=str(self.r.media))
+        e.update(env or {})
+        return subprocess.run([str(LAYER / "bin/fabric-instance"), "--root", str(self.r.root), *args],
+                              capture_output=True, text=True, env=e, timeout=120, input=stdin)
+
+    def test_generalise_forgets_the_recorded_person(self):
+        from fabric_instance.core import write_json
+        self.r.paths.state.mkdir(parents=True, exist_ok=True)
+        write_json(self.r.paths.state / "instance-user.json", {"user": "alice"})
+        self.assertEqual(self.cli("generalise").returncode, 0)
+        self.assertFalse((self.r.paths.state / "instance-user.json").exists())
+
+    def test_status_asks_for_no_code_the_door_may_not_hold_and_none_on_a_cloud_vm(self):
+        with FakeDoor() as door:
+            self.r.put_seed(seed_for(door))
+            door.drop_reply.add("request")
+            fb(self.r).run()
+            self.assertNotIn("enter it", self.cli("status").stdout)
+        r2 = Root()
+        try:
+            with FakeDoor() as door:
+                r2.put_seed(seed_for(door, "cloud", secret=new_secret()))
+                fb(r2).run()
+                out = subprocess.run([str(LAYER / "bin/fabric-instance"), "--root", str(r2.root), "status"],
+                                     capture_output=True, text=True, timeout=60).stdout
+                self.assertIn("confirm the machine on its order", out)
+                self.assertNotIn("enter it", out)
+        finally:
+            r2.close()
+
+    def test_reset_waits_for_a_running_first_boot(self):
+        import fcntl
+        self.r.paths.state.mkdir(parents=True, exist_ok=True)
+        with open(self.r.paths.state / "firstboot.lock", "a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            p = self.cli("reset")
+        self.assertEqual(p.returncode, 75)
+        self.assertIn("running", p.stderr)
+
+    def test_root_without_sudo_records_no_person(self):
+        with FakeDoor() as door:
+            seed_file = self.r.root / "seed.json"
+            seed_file.write_text(json.dumps(seed_for(door)))
+            env = {k: v for k, v in os.environ.items() if k not in ("SUDO_USER", "FABRIC_INSTANCE_USER")}
+            env["FABRIC_INSTANCE_SEED_DIRS"] = str(self.r.media)
+            subprocess.run([str(LAYER / "bin/fabric-instance"), "--root", str(self.r.root), "pair", "--seed",
+                            str(seed_file), "--max-wait", "0"], capture_output=True, text=True, env=env, timeout=120)
+            self.assertFalse((self.r.paths.state / "instance-user.json").exists())
+
+    def test_a_volume_made_again_keeps_one_crypttab_line(self):
+        with FakeDoor() as door:
+            self.r.put_seed(seed_for(door, "cloud", secret=new_secret(), dataVolume={"device": "/dev/vdb"}))
+            (self.r.root / "dev").mkdir(exist_ok=True)
+            (self.r.root / "dev/tpmrm0").write_text("")
+            (self.r.root / "etc").mkdir(exist_ok=True)
+            (self.r.root / "etc/crypttab").write_text("other /dev/sda2 none luks\nfabric-data UUID=old none luks\n")
+            from fabric_instance.core import write_json
+            self.r.paths.state.mkdir(parents=True, exist_ok=True)
+            write_json(self.r.paths.state / "data-volume.json", {"state": "formatting", "target": "/dev/vdb"})
+
+            class R(FailRunner):
+                def output(self, argv):
+                    if argv[:1] == ["blkid"]:
+                        return "0b6f6c1e-3a52-4d6e-9d0a-2a6d1d4c9e11\n"
+                    return DryRunner.output(self, argv)
+            fb(self.r, runner=R(present={"cryptsetup", "systemd-cryptenroll", "mkfs.btrfs"}, rc={"blkid": 0})).run()
+            tab = (self.r.root / "etc/crypttab").read_text().splitlines()
+            self.assertEqual([l for l in tab if l.startswith("fabric-data")],
+                             ["fabric-data UUID=0b6f6c1e-3a52-4d6e-9d0a-2a6d1d4c9e11 none luks,tpm2-device=auto,nofail"])
+            self.assertIn("other /dev/sda2 none luks", tab)
+
+    def test_a_file_error_in_a_step_is_a_named_failure(self):
+        from fabric_instance import firstboot as fbm
+
+        class Broken(fbm.Firstboot):
+            def step_hostname(self):
+                raise PermissionError("no")
+        with FakeDoor() as door:
+            self.r.put_seed(seed_for(door, "cloud", secret=new_secret()))
+            out = Broken(self.r.paths, runner=DryRunner(), sleep=lambda s: None, max_wait_s=0).run()
+            self.assertEqual((out["at_step"], out["code"]), ("hostname", "os_error:PermissionError"))
+
