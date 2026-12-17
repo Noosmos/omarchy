@@ -1,0 +1,24 @@
+[Unit]
+Description=Fabric instance first boot: seed, identity, agents, pairing, first beacon
+Documentation=file:///usr/share/doc/fabric-instance/README.md
+Wants=network-online.target time-sync.target
+# the pairing request carries the time and the door checks it within 300 s. time-sync.target waits for a real sync
+# only where a wait service (systemd-time-wait-sync) is enabled; elsewhere a request refused for its clock is retried
+After=network-online.target time-sync.target fabric-instance-cidata.service
+ConditionPathExists=!/var/lib/fabric-instance/steps/done
+
+[Service]
+# Type=simple, not oneshot: a oneshot in multi-user.target would hold the login screen while it waits for the person.
+Type=simple
+ExecStart=/usr/bin/fabric-instance firstboot --max-wait 900
+Restart=on-failure
+# 65: a cloud claim refused for good; retrying could not help and would only fill the journal
+RestartPreventExitStatus=65
+RestartSec=60s
+Nice=10
+IOSchedulingClass=idle
+UMask=0077
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target
