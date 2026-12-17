@@ -142,6 +142,12 @@ def main(argv=None) -> int:
                     return 1
             else:
                 write_json(paths.etc_seed, doc)
+            # the person this runs for: their SSH keys and agents, also when the first-boot unit finishes it later
+            import os as _os
+            user = _os.environ.get("FABRIC_INSTANCE_USER")
+            if user and user != "root":
+                paths.state.mkdir(parents=True, exist_ok=True)
+                write_json(paths.state / "instance-user.json", {"user": user})
 
             def ask(grant: dict) -> bool:
                 from .pairing import account_text
@@ -164,10 +170,13 @@ def main(argv=None) -> int:
             fb = Firstboot(paths, max_wait_s=a.max_wait, consent=ask, announce=lambda t: print(t, flush=True))
             out = fb.run()
             p = read_json(paths.pending)  # only a live pairing: an expired one's code is never shown
-            if out["state"] != "done" and p and p.get("userCode") and not p.get("offer") and not p.get("ack"):
+            if out["state"] != "done" and p and p.get("sent") and p.get("userCode") and not p.get("offer") \
+                    and not p.get("ack"):
                 print(f"Enter code {p['userCode']} at {p['confirmAt']} (device {p['fingerprint']}), then run again.")
-            elif out["state"] != "done" and p:
+            elif out["state"] != "done" and p and (p.get("offer") or p.get("ack")):
                 print("The code was entered; run this again to finish.")
+            elif out["state"] != "done" and p:
+                print("The door has not answered yet; run this again for the code.")
             print(json.dumps(out, sort_keys=True))
             return 0 if out["state"] == "done" else (EX_TEMPFAIL if out.get("code") in WAITING else 1)
         if a.cmd == "beacon":
@@ -186,7 +195,7 @@ def main(argv=None) -> int:
                 from .pairing import account_text, printable
                 done = [k for k, v in s["steps"].items() if v]
                 print(f"fabric-instance {s['layer']}: steps done {len(done)}/{len(STEPS)}; "
-                      f"instance {s['instanceId'] or 'not paired'}")
+                      f"instance {printable(s['instanceId']) if s['instanceId'] else 'not paired'}")
                 pr = s["pairing"]
                 if pr and pr.get("offer"):
                     o = pr["offer"]
@@ -201,6 +210,10 @@ def main(argv=None) -> int:
         if a.cmd == "reset":
             if read_json(paths.instance):
                 print("reset: this machine is paired; nothing changed", file=sys.stderr)
+                return 1
+            if (read_json(paths.seed_copy) or {}).get("mode") == "cloud":
+                # its key is pinned by the order: a new key would contest the order and fail it for good
+                print("reset: this is a cloud VM waiting for its order; nothing changed", file=sys.stderr)
                 return 1
             from .pairing import clear_code
             # only the layer's own pairing state and what the old seed brought (its SSH keys, its agent record): the

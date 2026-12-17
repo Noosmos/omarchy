@@ -87,9 +87,10 @@ read the code and race the person to the website. With no answer at `pair`'s pro
 refused: the person accepts with `sudo fabric-instance consent --account <id>` and runs `pair` again (or the
 first-boot unit, where it is enabled, finishes by itself).
 
-A person's own machine changes nothing for the seed before they consent: its SSH keys, sshd and the agents come after
-the pairing (on a cloud VM before it, so the order's VM is ready when it is confirmed), the instance user is the person
-who ran `sudo`, and the machine keeps its own hostname. A cloud seed, which binds with nobody asked, is taken only by a
+A person's own machine changes nothing for the seed before they consent: its data volume, SSH keys, sshd and the
+agents come after the pairing (on a cloud VM before it, so the order's VM is ready when it is confirmed), the instance
+user is the person who ran `sudo fabric-instance pair` (recorded, so the first-boot unit uses it too), and the machine
+keeps its own hostname. `reset` never touches a cloud VM waiting for its order (its key is pinned by the order). A cloud seed, which binds with nobody asked, is taken only by a
 VM made from the Fabric image (`generalise` leaves the mark first boot records); a person's machine refuses one from a
 drive or a metadata answer. `consent` shows the account and asks
 on a terminal; without one it needs `--account` with the id the machine names. That consent holds for that one grant: it goes with its request when the request ends, so it never accepts a later code or an

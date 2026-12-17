@@ -30,7 +30,8 @@ from .door import NO_REDIRECT, Door
 # hostname before request: the door shows the request's hostname next to the code, so it is the seed's, not the image's
 STEPS = ("identity", "seed", "hostname", "request", "datavolume", "ssh", "agents", "pair", "beacon", "done")
 # A person's own machine changes nothing for the seed (SSH keys, sshd, firewall, agents) before they consented
-LOCAL_STEPS = ("identity", "seed", "hostname", "request", "datavolume", "pair", "ssh", "agents", "beacon", "done")
+LOCAL_STEPS = ("identity", "seed", "hostname", "request", "pair", "datavolume", "ssh", "agents", "beacon", "done")
+INSTANCE_USER = "instance-user.json"  # in the state folder: the person `pair` ran for (the unit has no sudo user)
 ORIGIN = "origin.json"  # in the state folder: {"image": true} when this disk was a generalised image
 
 
@@ -131,6 +132,16 @@ class Firstboot:
         return None  # not answered for this grant: the unit keeps waiting, it never refuses for the person
 
     # -- bookkeeping
+    def instance_user(self) -> str:
+        """The user the seed's SSH keys and agents are for: the person `pair` recorded (a person's own machine, also
+        when the unit finishes later), else FABRIC_INSTANCE_USER (the image's unit drop-in), else `fabric`."""
+        try:
+            rec = read_json(self.paths.state / INSTANCE_USER) or {}
+        except LayerError:
+            rec = {}
+        user = rec.get("user") if isinstance(rec.get("user"), str) else None
+        return user or os.environ.get("FABRIC_INSTANCE_USER") or "fabric"
+
     def live(self) -> bool:
         """True on the machine itself; under another root (tests, an image build's target) nothing system-wide runs."""
         return str(self.paths.root) == "/"
@@ -276,6 +287,10 @@ class Firstboot:
         except LayerError as exc:
             # The documented fallback holds for every failure, not only a missing TPM2: defer, keep pairing.
             r(["cryptsetup", "close", "fabric-data"], check=False)
+            if not dv.get("device"):  # the image file this run made holds nothing yet: it does not stay on the root
+                img = self.paths.root / target.lstrip("/")
+                if img.is_file():
+                    img.unlink()
             write_json(record, {"state": "deferred", "reason": "setup-failed", "at": iso(self.now())})
             self.log("datavolume", "deferred", "setup-failed:" + exc.code)
             return
@@ -329,7 +344,7 @@ class Firstboot:
         keys = (self.seed.get("ssh") or {}).get("authorizedKeys") or []
         if not keys:
             return
-        user = os.environ.get("FABRIC_INSTANCE_USER", "fabric")
+        user = self.instance_user()
         if self.live():
             try:
                 pwd.getpwnam(user)
@@ -386,7 +401,7 @@ class Firstboot:
             return
         # The package goes in as root; the per-user parts (the account dispatcher, the launcher, the shared agent
         # instructions link) are Omarchy's per-user scripts and run as the instance user in that user's home.
-        user = os.environ.get("FABRIC_INSTANCE_USER", "fabric")
+        user = self.instance_user()
         home = f"/home/{user}"
         try:
             pwd.getpwnam(user)

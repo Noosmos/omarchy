@@ -1961,14 +1961,19 @@ class NinthRoundTest(unittest.TestCase):
 
     def test_a_local_machine_changes_nothing_for_the_seed_before_consent(self):
         with FakeDoor() as door:
-            self.r.put_seed(seed_for(door))
-            runner = DryRunner(present={"omarchy-install-ai-cli"})
+            self.r.put_seed(seed_for(door, dataVolume={"device": "/dev/vdb", "sizeGb": 8}))
+            (self.r.root / "dev").mkdir(exist_ok=True)
+            (self.r.root / "dev/tpmrm0").write_text("")
+            runner = FailRunner(present={"omarchy-install-ai-cli", "cryptsetup", "systemd-cryptenroll", "mkfs.btrfs"},
+                                rc={"blkid": 2})
             out = fb(self.r, runner=runner).run()
             self.assertEqual(out["at_step"], "pair")
             self.assertNotIn("ssh", out["steps"])
             self.assertNotIn("agents", out["steps"])
             self.assertFalse((self.r.root / "home/fabric/.ssh/authorized_keys").exists())
             self.assertFalse([c for c in runner.calls if c[:1] == ["pacman"]])
+            self.assertFalse([c for c in runner.calls if c[:1] in (["cryptsetup"], ["mkfs.btrfs"], ["fallocate"])])
+            self.assertFalse((self.r.root / "etc/crypttab").exists())
             door.confirm(read_json(self.r.paths.pending)["userCode"])
             self.assertEqual(fb(self.r, runner=runner, consent=lambda g: True).run()["state"], "done")
             self.assertTrue((self.r.root / "home/fabric/.ssh/authorized_keys").exists())
@@ -2005,4 +2010,104 @@ class NinthRoundTest(unittest.TestCase):
     def test_the_data_volume_device_refuses_a_trailing_newline(self):
         with FakeDoor() as door:
             self.assertTrue(validate_seed(seed_for(door, dataVolume={"device": "/dev/vdb\n"})))
+
+
+class TenthRoundTest(unittest.TestCase):
+    """Independent review round 10 at 7a476d12."""
+
+    def setUp(self):
+        self.r = Root()
+
+    def tearDown(self):
+        self.r.close()
+
+    def cli(self, *args, stdin=None, env_extra=None):
+        env = dict(os.environ, FABRIC_INSTANCE_SEED_DIRS=str(self.r.media), **(env_extra or {}))
+        return subprocess.run([str(LAYER / "bin/fabric-instance"), "--root", str(self.r.root), *args],
+                              capture_output=True, text=True, env=env, timeout=120, input=stdin)
+
+    def test_reset_never_touches_a_cloud_vm_waiting_for_its_order(self):
+        with FakeDoor() as door:
+            self.r.put_seed(seed_for(door, "cloud", secret=new_secret()))
+            fb(self.r).run()
+            key = self.r.paths.device_key.read_bytes()
+            p = self.cli("reset")
+            self.assertEqual(p.returncode, 1)
+            self.assertIn("cloud VM", p.stderr)
+            self.assertEqual(self.r.paths.device_key.read_bytes(), key)
+
+    def test_pair_never_asks_for_a_code_the_door_may_not_hold(self):
+        with FakeDoor() as door:
+            seed_file = self.r.root / "seed.json"
+            seed_file.write_text(json.dumps(seed_for(door)))
+            door.drop_reply.add("request")
+            p = self.cli("pair", "--seed", str(seed_file), "--max-wait", "0")
+            self.assertNotIn("Enter code", p.stdout)
+            self.assertIn("has not answered yet", p.stdout)
+
+    def test_pair_records_its_person_for_the_unit(self):
+        with FakeDoor() as door:
+            seed_file = self.r.root / "seed.json"
+            seed_file.write_text(json.dumps(seed_for(door)))
+            env = dict(os.environ, FABRIC_INSTANCE_SEED_DIRS=str(self.r.media), SUDO_USER="alice")
+            env.pop("FABRIC_INSTANCE_USER", None)
+            subprocess.run([str(LAYER / "bin/fabric-instance"), "--root", str(self.r.root), "pair", "--seed",
+                            str(seed_file), "--max-wait", "0"], capture_output=True, text=True, env=env, timeout=120)
+            self.assertEqual(read_json(self.r.paths.state / "instance-user.json"), {"user": "alice"})
+            old = os.environ.get("FABRIC_INSTANCE_USER")
+            os.environ["FABRIC_INSTANCE_USER"] = "fabric"  # what the unit's environment says
+            try:
+                self.assertEqual(fb(self.r).instance_user(), "alice")
+            finally:
+                if old is None:
+                    os.environ.pop("FABRIC_INSTANCE_USER", None)
+                else:
+                    os.environ["FABRIC_INSTANCE_USER"] = old
+
+    def test_the_doors_pace_is_bounded(self):
+        from fabric_instance import pairing
+        self.assertEqual(pairing._poll_interval("soon", 5.0), 5.0)
+        self.assertEqual(pairing._poll_interval(float("nan"), 5.0), 5.0)
+        self.assertEqual(pairing._poll_interval(10 ** 9, 5.0), pairing.POLL_MAX_S)
+        self.assertEqual(pairing._poll_interval(0.01, 5.0), 1.0)
+        with FakeDoor() as door:
+            self.r.put_seed(seed_for(door))
+            fb(self.r).run()
+            p = read_json(self.r.paths.pending)
+            p["pollAfterSeconds"] = 10 ** 9
+            from fabric_instance.core import write_json
+            write_json(self.r.paths.pending, p)
+            slept = []
+            out = fb(self.r, max_wait_s=60, sleep=slept.append).run()
+            self.assertEqual(out["code"], "pairing_timeout")
+            self.assertLessEqual(sum(slept), 60)
+
+    def test_a_failed_volume_leaves_no_image_file(self):
+        with FakeDoor() as door:
+            self.r.put_seed(seed_for(door, "cloud", secret=new_secret()))
+            (self.r.root / "dev").mkdir(exist_ok=True)
+            (self.r.root / "dev/tpmrm0").write_text("")
+            img = self.r.root / "var/lib/fabric-data.img"
+
+            class R(FailRunner):
+                def run(self, argv, check=True):
+                    if argv[0] == "fallocate":
+                        img.parent.mkdir(parents=True, exist_ok=True)
+                        img.write_bytes(b"\0" * 16)
+                    return FailRunner.run(self, argv, check)
+            fb(self.r, runner=R(present={"cryptsetup", "systemd-cryptenroll", "mkfs.btrfs"},
+                                fail={"systemd-cryptenroll"})).run()
+            self.assertEqual(read_json(self.r.paths.state / "data-volume.json")["reason"], "setup-failed")
+            self.assertFalse(img.exists())
+
+    def test_a_grant_with_a_malformed_instance_id_is_refused(self):
+        with FakeDoor() as door:
+            def bad(g):
+                g["instanceId"] = "ins_\x1b[2J"
+                return g
+            door.grant_hook = bad
+            self.r.put_seed(seed_for(door))
+            fb(self.r).run()
+            door.confirm(read_json(self.r.paths.pending)["userCode"])
+            self.assertEqual(fb(self.r).run()["code"], "grant_invalid")
 

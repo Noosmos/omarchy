@@ -7,7 +7,10 @@ Before=fabric-instance-firstboot.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-# Under a 0700 folder: the seed may hold a provisioning secret, and no local user reads it before the claim.
+# Under a 0700 folder: the seed may hold a provisioning secret, and no local user reads it through this mount. The
+# device node itself is udev's: a seed attached as a CD-ROM can carry the active seat's uaccess ACL, so a desktop user
+# of the VM could read it before the claim; the pinned device key limits that to contesting the order (a failed
+# order, never a hijack), and the early request keeps the window short.
 ExecStart=/usr/bin/mkdir -p -m 0700 /run/fabric-instance/private
 ExecStart=/usr/bin/mkdir -p /run/fabric-instance/private/cidata
 ExecStart=/usr/bin/mount -o ro,nosuid,nodev,noexec /dev/disk/by-label/cidata /run/fabric-instance/private/cidata

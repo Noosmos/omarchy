@@ -22,7 +22,7 @@ import subprocess
 import time
 from typing import Callable, Optional
 
-from .core import (LAYER_VERSION, ULID_RE, DeviceKey, LayerError, Paths, _secret_file, b64url, door_key, iso,
+from .core import (INSTANCE_ID_RE, LAYER_VERSION, ULID_RE, DeviceKey, LayerError, Paths, _secret_file, b64url, door_key, iso,
                    new_token, new_ulid, parse_iso, read_json, user_code, utcnow, verify, write_json)
 
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -194,6 +194,20 @@ def account_text(offer: dict) -> str:
             f"{estate}, role {printable(offer.get('role'))})")
 
 
+POLL_MAX_S = 300.0
+
+
+def _poll_interval(value, default: float) -> float:
+    """The door's pace, as a number of seconds from 1 to POLL_MAX_S; anything else keeps the default."""
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return default
+    if v != v or v <= 0:  # NaN, zero, negative
+        return default
+    return max(1.0, min(v, POLL_MAX_S))
+
+
 def show_code(paths: Paths, pending: dict, announce: Optional[Callable[[str], None]] = None) -> None:
     """The code where the person can read it: `fabric-instance status`, the runtime file
     /run/fabric-instance/pairing.txt, text consoles (getty reads /etc/issue.d; Omarchy's graphical greeter does not),
@@ -255,6 +269,8 @@ def check_grant(paths: Paths, grant: dict, seed: dict, key: DeviceKey, pending: 
         raise LayerError("bad_door_signature", "the grant is not signed by the pinned door key")
     if grant.get("schema") != "pairing-grant/1" or grant.get("oneTime") is not True:
         raise LayerError("grant_invalid", "not a one-time pairing-grant/1")
+    if not (isinstance(grant.get("instanceId"), str) and INSTANCE_ID_RE.match(grant["instanceId"])):
+        raise LayerError("grant_invalid", "the grant's instanceId breaks the contract's pattern")
     if not _shown_fields_ok(grant):
         raise LayerError("grant_invalid", "the grant's account or instance fields break the contract's patterns")
     sent = (read_json(paths.state / "sent-nonces.json") or {}).get(b64url(key.public)) or [pending["nonce"]]
@@ -291,7 +307,7 @@ def finish(paths: Paths, seed: dict, door: Door, key: DeviceKey, *, sleep: Calla
         return _acknowledge(paths, seed, door, key, pending, now)
     if announce is not None and pending.get("sent"):
         show_code(paths, pending, announce)  # a later `pair` run says the code (or the account) before it waits
-    interval = float(pending.get("pollAfterSeconds") or 5)
+    interval = _poll_interval(pending.get("pollAfterSeconds"), 5.0)
     waited = 0.0
     while True:
         try:
@@ -314,10 +330,10 @@ def finish(paths: Paths, seed: dict, door: Door, key: DeviceKey, *, sleep: Calla
         if state in ("denied", "expired"):
             _abandon(paths, seed, f"pairing_{state}")
             raise LayerError(f"pairing_{state}", "the door did not grant this request; the next run asks again")
-        interval = max(interval, float(ans.get("pollAfterSeconds") or interval))
+        interval = max(interval, _poll_interval(ans.get("pollAfterSeconds"), interval))
         if state == "slow_down":
-            interval *= 2
-        if waited >= max_wait_s:
+            interval = min(interval * 2, POLL_MAX_S)
+        if waited + interval > max_wait_s:  # never sleep past the run's wait; the unit retries
             raise LayerError("pairing_timeout", "no confirmation yet; the unit retries")
         sleep(interval)
         waited += interval
