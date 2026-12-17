@@ -590,3 +590,62 @@ class MetadataSeedTest(unittest.TestCase):
                     srv.server_close()
         finally:
             r.close()
+
+
+class ContractShapeTest(unittest.TestCase):
+    """The bodies the machine sends match the instance contract's closed shapes (pairing-request/1 machine block,
+    signed pairing-ack/1, cloudId as the platform writes it)."""
+
+    def setUp(self):
+        self.r = Root()
+
+    def tearDown(self):
+        self.r.close()
+
+    def _facts(self, machine_id: str):
+        from fabric_instance import pairing
+        (self.r.root / "etc").mkdir(exist_ok=True)
+        (self.r.root / "etc/machine-id").write_text(machine_id + "\n")
+        (self.r.root / "etc/os-release").write_text('NAME="Omarchy"\nID=omarchy\nVERSION_ID="4.6.1"\n')
+        dmi = self.r.root / "sys/class/dmi/id/product_name"
+        dmi.parent.mkdir(parents=True, exist_ok=True)
+        dmi.write_text("Apple Virtualization  Generic Platform\n")
+        return pairing.machine_facts(self.r.paths)
+
+    def test_machine_block_is_closed_and_never_the_raw_machine_id(self):
+        raw = secrets.token_hex(16)
+        m = self._facts(raw)
+        self.assertEqual(set(m), {"machineId", "platform", "arch", "model", "hostname", "osVersion"})
+        self.assertRegex(m["machineId"], r"^sha256:[0-9a-f]{64}$")
+        self.assertNotIn(raw, json.dumps(m))
+        self.assertEqual((m["platform"], m["osVersion"], m["model"]),
+                         ("linux", "omarchy-4.6.1", "Apple Virtualization Generic Platform"))
+        self.assertIn(m["arch"], ("arm64", "x86_64"))
+        self.assertEqual(self._facts(raw)["machineId"], m["machineId"], "stable on one machine")
+        self.assertNotEqual(self._facts(secrets.token_hex(16))["machineId"], m["machineId"], "new on a clone")
+
+    def test_ack_is_a_signed_pairing_ack_and_an_unsigned_one_is_refused(self):
+        from fabric_instance.door import Door
+        with FakeDoor() as door:
+            self.r.put_seed(seed_for(door))
+            fb(self.r).run()
+            pending = read_json(self.r.paths.pending)
+            door.confirm(pending["userCode"])
+            out = fb(self.r, consent=lambda g: True).run()
+            self.assertEqual(out["state"], "done", out)
+            r = door.requests[pending["requestId"]]
+            self.assertEqual(r["state"], "acked")
+            # a bare {grantId, accepted} ack (the shape before the contract closed) is refused even when call-signed
+            key = DeviceKey.load_or_create(self.r.paths.device_key, self.r.paths.kem_key)
+            r["state"] = "granted"
+            with self.assertRaises(LayerError) as cm:
+                Door(door.url, key).ack(pending["requestId"], {"grantId": r["grant"]["grantId"], "accepted": True})
+            self.assertEqual(cm.exception.code, "bad_signature")
+
+    def test_cloud_seed_takes_a_uuid_or_a_ulid_cloud_id(self):
+        with FakeDoor() as door:
+            for cid in ("0f8fad5b-d9cb-469f-a165-70867728950e", "01KCN4ZJ3Q8W7V2M5X9T6R1B0D"):
+                s = seed_for(door, "cloud", secret=new_secret(), cloud_id=cid)
+                self.assertEqual(validate_seed(s), [], cid)
+            s = seed_for(door, "cloud", secret=new_secret(), cloud_id="cloud-1")
+            self.assertTrue(any("cloudId" in p for p in validate_seed(s)))

@@ -199,6 +199,9 @@ class FakeDoor:
                         return self._err(410, "gone")
                     if not self._call_ok(r["publicKey"], raw):
                         return self._err(401, "unauthorised")
+                    if msg.get("schema") != "pairing-ack/1" or msg.get("requestId") != parts[3] \
+                            or not verify(b64url_bytes(r["publicKey"]), msg):
+                        return self._err(400, "bad_signature", "pairing-ack/1 signed by the paired device")
                     if msg.get("grantId") != r["grant"]["grantId"]:
                         return self._err(409, "conflict", "grant id")
                     r["state"] = "acked"

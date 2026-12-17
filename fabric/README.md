@@ -53,7 +53,7 @@ image lists in `/usr/share/fabric-instance/metadata-urls`).
   "pairing": {
     "platformUrl": "https://door.example",
     "doorPublicKey": "<the door's Ed25519 public key, base64url>",
-    "cloudId": "<the order's cloud id, uuid>",
+    "cloudId": "<the order's cloud id, uuid or ULID>",
     "provisioningSecret": "<one-time, cloud only>",
     "claimDeadline": "2026-12-17T03:00:00Z"
   },

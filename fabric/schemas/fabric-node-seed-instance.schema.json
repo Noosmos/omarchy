@@ -17,7 +17,7 @@
       "properties": {
         "platformUrl": {"type": "string", "pattern": "^(https://.+|http://(127\\.0\\.0\\.1|localhost|\\[::1\\])(:\\d+)?(/.*)?)$"},
         "doorPublicKey": {"type": "string", "pattern": "^[A-Za-z0-9_-]{43}$", "description": "the door's Ed25519 public key, pinned: a grant signed by any other key is refused"},
-        "cloudId": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"},
+        "cloudId": {"type": "string", "anyOf": [{"pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"}, {"pattern": "^[0-9A-HJKMNP-TV-Z]{26}$"}]},
         "provisioningSecret": {"type": "string", "pattern": "^[A-Za-z0-9_-]{22,}$"},
         "claimDeadline": {"type": "string", "pattern": "^\\d{4}-\\d\\d-\\d\\dT\\d\\d:\\d\\d:\\d\\dZ$"}
       }

@@ -11,21 +11,47 @@
 from __future__ import annotations
 
 import datetime as _dt
+import hashlib
+import hmac
 import platform
 import socket
 import time
 from typing import Callable, Optional
 
-from .core import (LAYER_VERSION, DeviceKey, LayerError, Paths, b64url, door_key, iso, new_token, new_ulid,
-                   parse_iso, read_json, user_code, utcnow, verify, write_json)
+from .core import (LAYER_VERSION, DeviceKey, LayerError, Paths, _secret_file, b64url, door_key, iso, new_token,
+                   new_ulid, parse_iso, read_json, user_code, utcnow, verify, write_json)
+from .beacon import omarchy_version as beacon_version
 from .door import Door
 
 GRANT_MAX_TTL_S = 300
 
 
-def machine_facts() -> dict:
-    """What the website shows next to the code: nothing a person would call private."""
-    return {"os": "omarchy", "arch": platform.machine() or "unknown", "hostname": socket.gethostname()[:63]}
+ARCHES = {"aarch64": "arm64", "arm64": "arm64", "x86_64": "x86_64", "amd64": "x86_64"}
+MACHINE_ID_CONTEXT = b"fabric-instance machineId v1"
+
+
+def machine_facts(paths: Paths) -> dict:
+    """The machine block of pairing-request/1 (exactly machineId, platform, arch, model, hostname, osVersion): what the
+    website shows next to the code, nothing a person would call private. machineId is never the raw /etc/machine-id:
+    it is HMAC-SHA256 keyed by it over a fixed context (the app-specific id systemd recommends), so it is stable on
+    this machine, differs on every clone (first boot makes a new machine-id) and cannot be joined with other apps' ids.
+    """
+    arch = ARCHES.get((platform.machine() or "").lower())
+    if arch is None:
+        raise LayerError("unsupported_arch", f"an instance runs on arm64 or x86_64, not {platform.machine()!r}")
+    mid_file = paths.root / "etc/machine-id"
+    mid = mid_file.read_bytes().strip() if mid_file.is_file() else b""
+    if not mid:  # no machine-id (a container): a random per-install value kept beside the device key
+        mid = b64url(_secret_file(paths.state / "machine-salt", 32)).encode()
+    model = ""
+    dmi = paths.root / "sys/class/dmi/id/product_name"
+    if dmi.is_file():
+        model = " ".join(dmi.read_text(encoding="utf-8", errors="replace").split())
+    version = beacon_version(paths)
+    return {"machineId": "sha256:" + hmac.new(mid, MACHINE_ID_CONTEXT, hashlib.sha256).hexdigest(),
+            "platform": "linux", "arch": arch, "model": (model or "unknown")[:64],
+            "hostname": (socket.gethostname() or "localhost")[:63],
+            "osVersion": ("omarchy-" + version if version else "omarchy")[:32]}
 
 
 def start(paths: Paths, seed: dict, door: Door, key: DeviceKey, now: Optional[_dt.datetime] = None,
@@ -34,7 +60,7 @@ def start(paths: Paths, seed: dict, door: Door, key: DeviceKey, now: Optional[_d
     nonce = new_token(32)
     body = {"schema": "pairing-request/1", "requestId": new_ulid(t), "purpose": "create", "mode": seed["mode"],
             "deviceKey": {"alg": "ed25519", "publicKey": b64url(key.public)},
-            "kemPublicKey": b64url(key.kem_public), "nonce": nonce, "machine": machine_facts(),
+            "kemPublicKey": b64url(key.kem_public), "nonce": nonce, "machine": machine_facts(paths),
             # one of appVersion and imageManifestDigest is non-null: an image VM names its manifest, a machine that
             # installed the layer by hand names the layer as its app
             "software": {"appVersion": None if image_digest else LAYER_VERSION, "imageManifestDigest": image_digest,
@@ -124,7 +150,9 @@ def finish(paths: Paths, seed: dict, door: Door, key: DeviceKey, *, sleep: Calla
     check_grant(grant, seed, key, pending, now())
     accepted = seed["mode"] == "cloud" or bool(consent(grant))
     local_id = new_ulid(now())
-    door.ack(pending["requestId"], grant["grantId"], local_id, accepted)
+    door.ack(pending["requestId"], key.sign({"schema": "pairing-ack/1", "requestId": pending["requestId"],
+                                             "grantId": grant["grantId"], "localInstanceId": local_id,
+                                             "accepted": accepted, "at": iso(now())}))
     if not accepted:
         paths.pending.unlink()
         clear_code(paths)

@@ -4,7 +4,7 @@
                                                              `Authorization: Provision <secret>`   -> 202 pending
     GET  {platform}/v1/instances/pairings/{requestId}        call-signed   -> 202 pending | 200 pairing-grant/1
                                                                              | 403 denied | 410 expired or consumed
-    POST {platform}/v1/instances/pairings/{requestId}/ack    call-signed   {grantId, localInstanceId, accepted}
+    POST {platform}/v1/instances/pairings/{requestId}/ack    call-signed   pairing-ack/1 (signed body)
     POST {platform}/v1/instances/{instanceId}/beacons        call-signed, instance-beacon/1 (signed)
                                                              -> {accepted, serverTime, desiredState, cadenceSeconds}
 
@@ -85,10 +85,10 @@ class Door:
             return {"state": "expired"}
         raise self._refused(status, payload)
 
-    def ack(self, request_id: str, grant_id: str, local_instance_id: str, accepted: bool = True) -> dict:
+    def ack(self, request_id: str, msg: dict) -> dict:
+        """pairing-ack/1, signed by the device key in its body and on the call (the door checks both)."""
         status, payload = self._call("POST", f"/v1/instances/pairings/{urllib.parse.quote(request_id, safe='')}/ack",
-                                     {"grantId": grant_id, "localInstanceId": local_instance_id,
-                                      "accepted": accepted})
+                                     msg)
         if status != 200:
             raise self._refused(status, payload)
         return payload

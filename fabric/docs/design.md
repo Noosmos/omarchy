@@ -27,6 +27,7 @@ How an Omarchy image becomes a ready Fabric instance, from the build to updates.
 | S6 | The beacon carries counts and slugs only, and refuses to send a credential-shaped value | `beacon.build` | built |
 | S7 | SSH is keys only, opened only when the seed brings keys | `firstboot.step_ssh` (Omarchy's sshd defaults kept) | built |
 | S8 | The image build checks the ISO's SHA-256 and records every input commit and digest | `build/build-cloud-image.sh` | written, not yet run on a KVM host |
+| S9 | What the machine sends has the contract's closed shapes: the pairing request's machine block is exactly `machineId` (an HMAC of `/etc/machine-id`, never the raw id), `platform`, `arch`, `model`, `hostname`, `osVersion`; the ack is a signed `pairing-ack/1` | `pairing.machine_facts`, `pairing.finish`, tests `ContractShapeTest`; the door's schemas accept the request, ack and beacon | built, tested |
 
 ## Build hosts
 
@@ -34,4 +35,4 @@ How an Omarchy image becomes a ready Fabric instance, from the build to updates.
 | --- | --- | --- |
 | Linux x86_64 with KVM | the x86_64 image | the primary route; upstream's harness needs QEMU and KVM |
 | Linux aarch64 with KVM | the aarch64 image | same harness (`omarchy-iso` builds and boots aarch64) |
-| Apple silicon Mac | no image build | Apple Virtualization runs aarch64 Linux guests (Tart, Lima), but upstream's harness drives QEMU only; useful for a manual boot test of the aarch64 ISO |
+| Apple silicon Mac | no image build | Apple Virtualization runs aarch64 Linux guests (Tart, Lima), but upstream's harness drives QEMU only. It does run the end-to-end test: the 4.6.1 aarch64 ISO installs unattended from a `cidata` drive, the layer goes in, a generalised clone boots, pairs and beats (no vTPM there, so the data volume is deferred) |

@@ -389,8 +389,11 @@ def validate_seed(seed: Any, now: Optional[_dt.datetime] = None) -> list:
         p.append("pairing.doorPublicKey must be base64url")
     cloud_fields = [k for k in ("cloudId", "provisioningSecret", "claimDeadline") if k in pair]
     if mode == "cloud":
-        if not (isinstance(pair.get("cloudId"), str) and UUID_RE.match(pair["cloudId"])):
-            p.append("a cloud seed names its cloudId (uuid)")
+        # The platform's clouds.id is a uuid (passioncode-platform clouds, the 0062 instance registry); the contract
+        # schemas of 17.12 write it as a ULID. Both are accepted and passed through unchanged until one is settled.
+        cid = pair.get("cloudId")
+        if not (isinstance(cid, str) and (UUID_RE.match(cid) or ULID_RE.match(cid))):
+            p.append("a cloud seed names its cloudId (uuid or ULID)")
         sec = pair.get("provisioningSecret")
         if not (isinstance(sec, str) and B64URL_RE.match(sec) and len(sec) >= 22):
             p.append("a cloud seed carries the provisioning secret (base64url, at least 16 random bytes)")
