@@ -80,8 +80,8 @@ def _rotate_keys(paths: Paths, seed: dict) -> None:
 CLOUD_FINAL = {"unauthorised", "gone", "replay", "claim_contested", "pairing_denied", "pairing_expired",
                "grant_expired", "ack_gone", "ack_expired"}
 CLOUD_FAILED = "pairing-failed.json"
-# After an ack is recorded the door may already hold it: only an explicit answer that the grant is gone starts over.
-ACK_FINAL = {"gone", "expired", "http_410"}
+# An ack is repeated only while the door cannot be reached; any answer of the door's own refuses it for good.
+ACK_NAMES = {"http_410": "gone", "http_404": "not_found"}
 
 
 def _abandon(paths: Paths, seed: dict, code: str = "") -> None:
@@ -215,6 +215,11 @@ def finish(paths: Paths, seed: dict, door: Door, key: DeviceKey, *, sleep: Calla
                 raise LayerError("pairing_lost", "the door holds no such request; the next run asks again")
             raise
         state = ans["state"]
+        if state in ("pending", "slow_down", "granted") and not (paths.run_dir / "pairing.txt").is_file():
+            # the door holds this request, but its first answer was lost or a reboot cleared /run: show the code now
+            pending["sent"] = True
+            write_json(paths.pending, pending)
+            show_code(paths, pending)
         if state == "granted":
             break
         if state in ("denied", "expired"):
@@ -255,8 +260,11 @@ def _acknowledge(paths: Paths, seed: dict, door: Door, key: DeviceKey, pending: 
                                                  "grantId": a["grantId"], "localInstanceId": a["localInstanceId"],
                                                  "accepted": a["accepted"], "at": iso(now())}))
     except LayerError as exc:
-        if exc.code in ACK_FINAL:  # the door says the grant is gone or expired: start over
-            _abandon(paths, seed, "ack_" + exc.code.replace("http_410", "gone"))
+        if exc.code != "door_unreachable":
+            # The door answered and refused this ack. A door answers a repeated ack with its first result, so a refusal
+            # means it holds no ack of ours and repeating it can never succeed: start over. On a cloud VM only a final
+            # code (CLOUD_FINAL) drops the provisioning secret; anything else asks again with it.
+            _abandon(paths, seed, "ack_" + ACK_NAMES.get(exc.code, exc.code))
         raise
     if not a["accepted"]:
         _abandon(paths, seed, "consent_refused")

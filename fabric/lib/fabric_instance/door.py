@@ -116,6 +116,9 @@ class Door:
         """pairing-ack/1, signed by the device key in its body and on the call (the door checks both)."""
         status, payload = self._call("POST", f"/v1/instances/pairings/{urllib.parse.quote(request_id, safe='')}/ack",
                                      msg)
+        if status in (403, 410) and not isinstance(payload.get("error"), dict):
+            # as for the poll: a proxy's or firewall's page is not the door refusing the ack
+            raise LayerError("door_unreachable", f"http {status} without the door's answer")
         if status != 200:
             raise self._refused(status, payload)
         return payload

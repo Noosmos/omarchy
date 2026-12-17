@@ -82,8 +82,10 @@ A local machine binds only when the person at it accepts: at the `pair` prompt, 
 
 A pairing survives lost answers: the request is recorded before it is sent (a lost answer is resumed by polling the
 same request), the grant and the ack are recorded before the ack (a lost ack answer is repeated, and the door answers
-a repeated ack with its first result), and a local pairing that ends without an instance asks again with new device
-keys, because the door uses a device key for one pairing only. A cloud VM keeps its key: the cloud pinned it.
+a repeated ack with its first result; an ack the door itself refuses is never repeated, the machine asks again), the
+code is shown again whenever the door is known to hold the request (after a lost answer or a reboot), and a local
+pairing that ends without an instance asks again with new device keys, because the door uses a device key for one
+pairing only. A cloud VM keeps its key: the cloud pinned it.
 
 ## The handshake
 

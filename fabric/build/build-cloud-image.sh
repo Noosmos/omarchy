@@ -115,7 +115,8 @@ root_vm 'bash /tmp/fabric-layer/fabric/install/fabric-layer.sh --enable'
 root_vm "mkdir -p /etc/systemd/system/fabric-instance-firstboot.service.d && printf '[Service]\nEnvironment=FABRIC_INSTANCE_USER=$guest_user\n' >/etc/systemd/system/fabric-instance-firstboot.service.d/10-user.conf"
 
 echo "[4] boot with nobody at the console"
-# The harness passphrase is upstream's public test value; it is replaced here and must never open a shipped disk.
+# The harness passphrase is upstream's public test value. This script does NOT replace it: the slot stays until the
+# per-VM rekey step ships (fabric/docs/design.md floor S2), so an image built here is for test VMs only.
 # Release 4.6.1 names it omarchy-setup-security-passwordless-login; upstream quattro renamed it (seen 17.12).
 pl='$(command -v omarchy-security-passwordless-login || command -v omarchy-setup-security-passwordless-login)'
 root_vm "printf '%s\0' omarchy | $pl __enable always"

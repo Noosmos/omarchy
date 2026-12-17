@@ -901,7 +901,7 @@ class CloneAndVolumeTest(unittest.TestCase):
             door.confirm_cloud(seed["pairing"]["cloudId"])
             self.assertEqual(fb(self.r).run()["state"], "done")
             dropin = self.r.root / beacon_mod.CADENCE_DROPIN
-            self.assertEqual(dropin.read_text(), "[Timer]\nOnUnitActiveSec=\nOnUnitActiveSec=120s\n")
+            self.assertEqual(dropin.read_text(), "[Timer]\nOnUnitActiveSec=\nOnBootSec=2min\nOnUnitActiveSec=120s\n")
             door.cadence = 600
             key = DeviceKey.load_or_create(self.r.paths.device_key, self.r.paths.kem_key)
             out = beacon_mod.send(self.r.paths, key)
@@ -1159,3 +1159,114 @@ class FourthReviewTest(unittest.TestCase):
         unit = (LAYER / "system/fabric-instance-cidata.service").read_text()
         self.assertIn("mkdir -p -m 0700 /run/fabric-instance/private", unit)
         self.assertIn("/run/fabric-instance/private/cidata", unit)
+
+
+class FifthReviewTest(unittest.TestCase):
+    """The independent judge's probes at a434b2d4 and fb37e2ce: P8 (a lost request answer hid the code), P17 (an ack
+    the door refused was repeated forever) and the cadence drop-in that dropped the timer's OnBootSec."""
+
+    def setUp(self):
+        self.r = Root()
+
+    def tearDown(self):
+        self.r.close()
+
+    def test_a_lost_request_answer_still_shows_the_code_once_the_door_answers(self):
+        with FakeDoor() as door:
+            self.r.put_seed(seed_for(door))
+            door.drop_reply.add("request")
+            self.assertEqual(fb(self.r).run()["code"], "door_unreachable")
+            self.assertFalse(self.r.paths.issue.exists(), "no code before the door is known to hold the request")
+            self.assertEqual(fb(self.r).run()["code"], "pairing_timeout")
+            pending = read_json(self.r.paths.pending)
+            self.assertTrue(pending["sent"])
+            self.assertIn(pending["userCode"], self.r.paths.issue.read_text())
+            self.assertIn(pending["userCode"], (self.r.paths.run_dir / "pairing.txt").read_text())
+            door.confirm(pending["userCode"])
+            self.assertEqual(fb(self.r, consent=lambda g: True).run()["state"], "done")
+            self.assertFalse(self.r.paths.issue.exists())
+
+    def test_a_reboot_that_cleared_run_shows_the_code_again(self):
+        with FakeDoor() as door:
+            self.r.put_seed(seed_for(door))
+            fb(self.r).run()
+            (self.r.paths.run_dir / "pairing.txt").unlink()
+            fb(self.r).run()
+            self.assertTrue((self.r.paths.run_dir / "pairing.txt").is_file())
+
+    def _refuse_ack(self, status, payload):
+        from fabric_instance.door import Door
+        real = Door.ack
+
+        def refused(door_self, rid, msg):
+            raise Door._refused(status, payload)
+        Door.ack = refused
+        self.addCleanup(setattr, Door, "ack", real)
+
+    def test_an_ack_the_door_refuses_starts_over_with_a_new_key(self):
+        for status, payload, code in ((404, {}, "http_404"), (403, {"error": {"code": "forbidden"}}, "forbidden"),
+                                      (401, {"error": {"code": "unauthorised"}}, "unauthorised"),
+                                      (409, {"error": {"code": "conflict"}}, "conflict")):
+            with self.subTest(status=status, code=code):
+                r = Root()
+                try:
+                    with FakeDoor() as door:
+                        r.put_seed(seed_for(door))
+                        fb(r).run()
+                        first = read_json(r.paths.pending)
+                        door.confirm(first["userCode"])
+                        from fabric_instance.door import Door
+                        real = Door.ack
+                        Door.ack = lambda s_, rid, msg, _e=Door._refused(status, payload): (_ for _ in ()).throw(_e)
+                        try:
+                            self.assertEqual(fb(r, consent=lambda g: True).run()["code"], code)
+                        finally:
+                            Door.ack = real
+                        self.assertIsNone(read_json(r.paths.pending), "the refused ack is not kept")
+                        self.assertEqual(fb(r).run()["code"], "pairing_timeout")  # asked again, not repeated
+                        second = read_json(r.paths.pending)
+                        self.assertNotEqual(second["fingerprint"], first["fingerprint"])
+                        self.assertEqual(len(door.requests), 2)
+                        door.confirm(second["userCode"])
+                        self.assertEqual(fb(r, consent=lambda g: True).run()["state"], "done")
+                finally:
+                    r.close()
+
+    def test_a_proxy_page_on_the_ack_keeps_it_for_the_next_run(self):
+        with FakeDoor() as door:
+            self.r.put_seed(seed_for(door))
+            fb(self.r).run()
+            door.confirm(read_json(self.r.paths.pending)["userCode"])
+            door.fail_next = {"ack": 403}  # an empty body: not the door's JSON
+            self.assertEqual(fb(self.r, consent=lambda g: True).run()["code"], "door_unreachable")
+            self.assertTrue(read_json(self.r.paths.pending).get("ack"), "the ack is kept and repeated")
+            self.assertEqual(fb(self.r).run()["state"], "done")
+            self.assertEqual(len(door.requests), 1)
+
+    def test_a_cloud_ack_refused_without_a_final_code_keeps_the_secret(self):
+        with FakeDoor() as door:
+            seed = seed_for(door, "cloud", secret=new_secret())
+            self.r.put_seed(seed)
+            fb(self.r).run()
+            door.confirm_cloud(seed["pairing"]["cloudId"])
+            door.fail_next = {"ack": 409}
+            door.fail_body = {"error": {"code": "conflict", "message": "try again"}}
+            self.assertEqual(fb(self.r).run()["code"], "conflict")
+            self.assertIn("provisioningSecret", read_json(self.r.paths.seed_copy)["pairing"])
+            self.assertIsNone(read_json(self.r.paths.state / "pairing-failed.json"))
+            self.assertEqual(fb(self.r).run()["state"], "done")  # the door answers the live pairing again
+
+    def test_the_cadence_drop_in_keeps_the_units_boot_trigger(self):
+        import re
+        unit = (LAYER / "system/fabric-instance-beacon.timer").read_text()
+        boot = re.search(r"^OnBootSec=(\S+)$", unit, re.M).group(1)
+        self.assertEqual(boot, beacon_mod.BOOT_DELAY)
+        self.r.paths.root.mkdir(parents=True, exist_ok=True)
+        beacon_mod.write_cadence(self.r.paths, 300)
+        lines = (self.r.root / beacon_mod.CADENCE_DROPIN).read_text().splitlines()
+        # every list trigger of the unit is stated again after the empty reset
+        reset = lines.index("OnUnitActiveSec=")
+        for key in ("OnBootSec", "OnUnitActiveSec"):
+            self.assertTrue(any(l.startswith(key + "=") and l != key + "=" for l in lines[reset + 1:]), key)
+        for key in re.findall(r"^(On\w+)=", unit, re.M):
+            self.assertTrue(any(l.startswith(key + "=") and l != key + "=" for l in lines[reset + 1:]), key)

@@ -28,7 +28,7 @@ How an Omarchy image becomes a ready Fabric instance, from the build to updates.
 | S7 | SSH is keys only, opened only when the seed brings keys | `firstboot.step_ssh` (Omarchy's sshd defaults kept); the image build disables the harness's sshd and its firewall rule before capture (`build/build-cloud-image.sh` step 5) | built; the build step is not yet run on a KVM host |
 | S8 | The image build checks the ISO's SHA-256 and records every input commit and digest | `build/build-cloud-image.sh` | written, not yet run on a KVM host |
 | S9 | What the machine sends has the contract's closed shapes: the pairing request's machine block is exactly `machineId` (an HMAC of `/etc/machine-id`, never the raw id), `platform`, `arch`, `model`, `hostname`, `osVersion`; the ack is a signed `pairing-ack/1` | `pairing.machine_facts`, `pairing.finish`, tests `ContractShapeTest`; the door's schemas accept the request, ack and beacon | built, tested |
-| S10 | Pairing survives lost answers and refusals without breaking the door's rules (one device key per pairing, a repeated ack answers the first result, a cloud key stays pinned) | `pairing.start`, `pairing.finish`, tests `ResumeAndRetryTest` | built, tested |
+| S10 | Pairing survives lost answers and refusals without breaking the door's rules (one device key per pairing, a repeated ack answers the first result, a cloud key stays pinned) | `pairing.start`, `pairing.finish`, tests `ResumeAndRetryTest`, `FifthReviewTest` | built, tested |
 | S11 | The data volume never blocks pairing and is never reported encrypted unless mounted: any setup failure closes the mapping and defers the volume | `firstboot.step_datavolume`, tests `CloneAndVolumeTest` | built, tested |
 
 ## Build hosts

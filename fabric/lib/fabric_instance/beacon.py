@@ -111,13 +111,16 @@ def build(paths: Paths, key: DeviceKey, *, running: Callable[[str], bool] = _run
 
 
 CADENCE_DROPIN = "etc/systemd/system/fabric-instance-beacon.timer.d/10-cadence.conf"
+BOOT_DELAY = "2min"  # the same as OnBootSec in system/fabric-instance-beacon.timer (a test ties the two)
 
 
 def write_cadence(paths: Paths, seconds: int) -> bool:
     """The beacon timer's interval as a drop-in. OnUnitActiveSec is a list setting: the empty line clears the unit's
-    own 5 minutes, else the timer would fire at the shorter of the two. Returns True when the file changed."""
+    own 5 minutes, else the timer would fire at the shorter of the two. An empty assignment resets every monotonic
+    and calendar trigger of the timer (systemd.timer(5)), so the unit's OnBootSec is stated again after it.
+    Returns True when the file changed."""
     dropin = paths.root / CADENCE_DROPIN
-    text = f"[Timer]\nOnUnitActiveSec=\nOnUnitActiveSec={int(seconds)}s\n"
+    text = f"[Timer]\nOnUnitActiveSec=\nOnBootSec={BOOT_DELAY}\nOnUnitActiveSec={int(seconds)}s\n"
     if dropin.is_file() and dropin.read_text(encoding="utf-8") == text:
         return False
     dropin.parent.mkdir(parents=True, exist_ok=True)
