@@ -108,7 +108,7 @@ class Door:
             return {"state": "denied"}
         if status == 410 and code in ("gone", "expired", "consumed", "burnt", "contested"):
             return {"state": "expired"}
-        if status in (403, 410) and not isinstance(payload.get("error"), dict):
+        if status in (403, 404, 410) and not isinstance(payload.get("error"), dict):
             raise LayerError("door_unreachable", f"http {status} without the door's answer")
         raise self._refused(status, payload)
 

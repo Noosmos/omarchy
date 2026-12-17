@@ -1088,7 +1088,8 @@ class ThirdReviewTest(unittest.TestCase):
                                 str(other), "--max-wait", "0"], capture_output=True, text=True,
                                env=dict(os.environ, FABRIC_INSTANCE_SEED_DIRS=str(self.r.media)))
             self.assertEqual(p.returncode, 1, p.stdout + p.stderr)
-            self.assertIn("generalise", p.stderr)
+            self.assertIn("fabric-instance reset", p.stderr)
+            self.assertNotIn("generalise", p.stderr)
             self.assertFalse(self.r.paths.etc_seed.exists())
 
 
@@ -1317,7 +1318,7 @@ class FifthRoundTest(unittest.TestCase):
             door.confirm(read_json(self.r.paths.pending)["userCode"])
             self.assertEqual(fb(self.r).run()["code"], "consent_pending")
 
-    def test_a_consent_is_kept_when_the_grant_expires_first_and_the_expiry_is_checked_before_use(self):
+    def test_a_consent_goes_with_a_grant_that_expired_before_use(self):
         with FakeDoor() as door:
             self.r.put_seed(seed_for(door))
             fb(self.r).run()
@@ -1325,8 +1326,10 @@ class FifthRoundTest(unittest.TestCase):
             fb(self.r).run()
             consent_cli(self.r)
             late = lambda: utcnow() + _dt.timedelta(hours=1)
+            self.assertTrue((self.r.paths.state / "consent").exists())
             self.assertEqual(fb(self.r, now=late).run()["code"], "grant_expired")
             self.assertEqual(door.instances, {})
+            self.assertFalse((self.r.paths.state / "consent").exists(), "the consent went with its expired grant")
 
     def test_ssh_is_keys_only_whatever_the_image_says(self):
         with FakeDoor() as door:
@@ -1753,4 +1756,124 @@ class SeventhRoundTest(unittest.TestCase):
             fb(self.r, runner=R(present={"cryptsetup", "systemd-cryptenroll", "mkfs.btrfs"}, rc={"blkid": 2})).run()
             tab = (self.r.root / "etc/crypttab").read_text()
             self.assertIn("fabric-data UUID=0b6f6c1e-3a52-4d6e-9d0a-2a6d1d4c9e11 none", tab)
+
+
+class EighthRoundTest(unittest.TestCase):
+    """Independent review round 8 at a4cbbf0b."""
+
+    def setUp(self):
+        self.r = Root()
+
+    def tearDown(self):
+        self.r.close()
+
+    def cli(self, *args, stdin=None):
+        env = dict(os.environ, FABRIC_INSTANCE_SEED_DIRS=str(self.r.media))
+        return subprocess.run([str(LAYER / "bin/fabric-instance"), "--root", str(self.r.root), *args],
+                              capture_output=True, text=True, env=env, timeout=120, input=stdin)
+
+    def test_a_later_pair_run_says_the_code_before_it_waits(self):
+        with FakeDoor() as door:
+            self.r.put_seed(seed_for(door))
+            fb(self.r).run()
+            said = []
+
+            def sleep(_s):
+                self.assertTrue(said, "the waiting code is said before the first wait")
+                raise LayerError("pairing_timeout", "stop the test wait")
+            fb(self.r, announce=said.append, max_wait_s=60, sleep=sleep).run()
+            self.assertIn(read_json(self.r.paths.pending)["userCode"], said[0])
+
+    def test_no_answer_at_the_pair_prompt_keeps_waiting(self):
+        with FakeDoor() as door:
+            seed_file = self.r.root / "seed.json"
+            seed_file.write_text(json.dumps(seed_for(door)))
+            self.cli("pair", "--seed", str(seed_file), "--max-wait", "0")
+            door.confirm(json.loads(self.cli("status", "--json").stdout)["pairing"]["userCode"])
+            p = self.cli("pair", "--seed", str(seed_file), "--max-wait", "0", stdin="")
+            self.assertIn("keeps waiting", p.stdout)
+            self.assertEqual([r.get("acks", 0) for r in door.requests.values()], [0], "nothing was refused")
+            self.assertIsNotNone(read_json(self.r.paths.pending))
+
+    def test_reset_forgets_an_unfinished_pairing_only(self):
+        with FakeDoor() as door:
+            self.r.put_seed(seed_for(door))
+            fb(self.r).run()
+            (self.r.root / "etc").mkdir(exist_ok=True)
+            (self.r.root / "etc/machine-id").write_text("abc\n")
+            (self.r.root / "etc/ssh").mkdir(exist_ok=True)
+            (self.r.root / "etc/ssh/ssh_host_ed25519_key").write_text("k")
+            self.assertEqual(self.cli("reset").returncode, 0)
+            self.assertIsNone(read_json(self.r.paths.pending))
+            self.assertFalse(self.r.paths.seed_copy.exists())
+            self.assertFalse(self.r.paths.issue.exists())
+            self.assertEqual((self.r.root / "etc/machine-id").read_text(), "abc\n")
+            self.assertTrue((self.r.root / "etc/ssh/ssh_host_ed25519_key").exists())
+            self.assertFalse((self.r.root / "etc/systemd/system/multi-user.target.wants").exists())
+            self.r.put_seed(seed_for(door))
+            self.assertEqual(fb(self.r).run()["code"], "pairing_timeout")
+            self.assertEqual(len(door.requests), 2)
+            door.confirm(read_json(self.r.paths.pending)["userCode"])
+            fb(self.r, consent=lambda g: True).run()
+            p = self.cli("reset")
+            self.assertEqual(p.returncode, 1)
+            self.assertIn("paired", p.stderr)
+
+    def test_the_code_is_readable_by_root_only(self):
+        with FakeDoor() as door:
+            self.r.put_seed(seed_for(door))
+            fb(self.r).run()
+            for f in (self.r.paths.issue, self.r.paths.run_dir / "pairing.txt"):
+                self.assertEqual(stat.S_IMODE(f.stat().st_mode), 0o600, f)
+
+    def test_a_proxy_404_page_on_the_poll_is_not_a_lost_request(self):
+        import http.server
+        import threading
+        from fabric_instance.door import Door
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                body = b"<html>not here</html>"
+                self.send_response(404)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            key = DeviceKey.load_or_create(self.r.paths.device_key, self.r.paths.kem_key)
+            with self.assertRaises(LayerError) as cm:
+                Door(f"http://127.0.0.1:{srv.server_address[1]}", key).poll("01MA1FCD0R4ZS26KRQ0000000A")
+            self.assertEqual(cm.exception.code, "door_unreachable")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_a_door_url_with_control_characters_is_refused(self):
+        with FakeDoor() as door:
+            seed = seed_for(door)
+            seed["pairing"]["platformUrl"] = "https://door.example/\x1b[2Jx"
+            self.assertTrue(validate_seed(seed))
+
+    def test_seed_keys_are_added_only_after_keys_only_is_read_back(self):
+        import unittest.mock as mock
+        from fabric_instance import firstboot as fbm
+
+        class Live(DryRunner):
+            def output(self, argv):
+                self.calls.append(list(argv))
+                return "passwordauthentication yes\n"
+
+        class LiveBoot(fbm.Firstboot):
+            def live(self):
+                return True
+        os.environ.setdefault("FABRIC_INSTANCE_USER", "fabric")
+        f = LiveBoot(self.r.paths, runner=Live(present={"sshd", "systemctl"}))
+        f.seed = {"ssh": {"authorizedKeys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBy test"]}}
+        with mock.patch.object(fbm.pwd, "getpwnam", return_value=None):
+            f.step_ssh()
+        self.assertFalse((self.r.root / "home/fabric/.ssh/authorized_keys").exists())
 

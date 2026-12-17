@@ -16,7 +16,9 @@ import hmac
 import os
 import platform
 import re
+import shutil
 import socket
+import subprocess
 import time
 from typing import Callable, Optional
 
@@ -213,14 +215,26 @@ def show_code(paths: Paths, pending: dict, announce: Optional[Callable[[str], No
     for path in (paths.issue, paths.run_dir / "pairing.txt"):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
-        os.chmod(path, 0o644)  # the person's desktop and getty read it; the unit's umask is 0077
-    os.chmod(paths.run_dir, 0o755)  # the folder too; secrets live only in its 0700 `private` folder
+        # root only: getty (root) shows it on the console, `sudo fabric-instance status` and `pair` (root) print it;
+        # another local user or an agent cannot read the code and race the person to the website
+        os.chmod(path, 0o600)
+    _reload_consoles(paths)
+
+
+def _reload_consoles(paths: Paths) -> None:
+    """agetty reads /etc/issue.d only when it draws its prompt: ask it to redraw so the console shows the change."""
+    if str(paths.root) == "/" and shutil.which("agetty"):
+        subprocess.run(["agetty", "--reload"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
 
 
 def clear_code(paths: Paths) -> None:
+    shown = False
     for path in (paths.issue, paths.run_dir / "pairing.txt"):
         if path.exists():
             path.unlink()
+            shown = True
+    if shown:
+        _reload_consoles(paths)
 
 
 def check_grant(paths: Paths, grant: dict, seed: dict, key: DeviceKey, pending: dict, now: _dt.datetime) -> None:
@@ -262,6 +276,8 @@ def finish(paths: Paths, seed: dict, door: Door, key: DeviceKey, *, sleep: Calla
         raise LayerError("no_pairing", "start pairing first")
     if pending.get("ack"):
         return _acknowledge(paths, seed, door, key, pending, now)
+    if announce is not None and pending.get("sent"):
+        show_code(paths, pending, announce)  # a later `pair` run says the code (or the account) before it waits
     interval = float(pending.get("pollAfterSeconds") or 5)
     waited = 0.0
     while True:

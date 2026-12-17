@@ -8,6 +8,8 @@
     fabric-instance beacon                   send one signed health beacon (the timer runs this)
     fabric-instance status [--json]          the steps, the pairing code if one is waiting, the instance id
     fabric-instance generalise               mark a build VM's disk as a generic image before it is captured
+    fabric-instance reset                    forget an unfinished pairing and its seed on this machine (never once paired;
+                                             machine-id, host keys and the data volume stay)
 
 Exit codes: 0 done, 1 refused or failed (the code is printed), 2 usage, 65 a cloud claim refused for good,
 75 waiting (for the person, the door or another run; retry later).
@@ -57,6 +59,7 @@ def main(argv=None) -> int:
     st = sub.add_parser("status")
     st.add_argument("--json", action="store_true")
     sub.add_parser("generalise")
+    sub.add_parser("reset")
     co = sub.add_parser("consent")
     co.add_argument("--account", help="the account id the machine names; required without a terminal")
     a = ap.parse_args(argv)
@@ -120,7 +123,7 @@ def main(argv=None) -> int:
                 return 1
             if (paths.steps / "seed").exists():
                 if read_json(paths.seed_copy) != doc and not read_json(paths.instance):
-                    print("pair: this machine already read another seed; run `fabric-instance generalise` to start "
+                    print("pair: this machine already read another seed; run `sudo fabric-instance reset` to start "
                           "over with this one", file=sys.stderr)
                     return 1
             else:
@@ -136,7 +139,9 @@ def main(argv=None) -> int:
                 try:
                     return input("Accept? [y/N] ").strip().lower() in ("y", "yes")
                 except EOFError:
-                    return False
+                    # no answer at all (no terminal, closed input): wait, never refuse for the person
+                    print("\nNo answer read; the machine keeps waiting. Accept later with: sudo fabric-instance consent")
+                    return None
 
             fb = Firstboot(paths, max_wait_s=a.max_wait, consent=ask, announce=lambda t: print(t, flush=True))
             out = fb.run()
@@ -175,6 +180,24 @@ def main(argv=None) -> int:
                     print(f"pairing code {pr['userCode']} (device {pr['fingerprint']}): enter it at {pr['confirmAt']}")
                 elif pr:
                     print(f"pairing waits for the door (device {pr['fingerprint']})")
+            return 0
+        if a.cmd == "reset":
+            if read_json(paths.instance):
+                print("reset: this machine is paired; nothing changed", file=sys.stderr)
+                return 1
+            from .pairing import clear_code
+            # only the layer's own pairing state: the next `pair` or first boot reads a seed and asks anew
+            for f in (paths.pending, paths.seed_copy, paths.state / "grant.json", paths.state / "consent",
+                      paths.state / "pairing-failed.json", paths.state / "sent-nonces.json", paths.device_key,
+                      paths.kem_key, paths.etc_seed, paths.pending.with_name(paths.pending.name + ".corrupt")):
+                if f.exists():
+                    f.unlink()
+            if paths.steps.exists():
+                for f in paths.steps.iterdir():
+                    if f.name in ("seed", "request", "pair", "beacon", "done"):
+                        f.unlink()
+            clear_code(paths)
+            print("reset: the unfinished pairing and its seed are forgotten")
             return 0
         if a.cmd == "generalise":
             paths.state.mkdir(parents=True, exist_ok=True)

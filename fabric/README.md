@@ -29,7 +29,7 @@ Every Fabric file lives under `fabric/`, so upstream Omarchy merges into this fo
 | Path | What it is |
 | --- | --- |
 | `lib/fabric_instance/` | the layer (Python standard library only): seed checks, the device keys (Ed25519 per RFC 8032 and X25519 per RFC 7748, pure Python), the pairing client, the signed beacon, the resumable first boot (identity, seed, an early pairing request for a cloud VM, encrypted data volume, hostname (a cloud VM takes the seed's; a person's machine keeps its own), SSH, agents installed by Omarchy and set up as the instance user, pairing, beacon) |
-| `bin/fabric-instance` | the command: `seed-check`, `pair`, `consent`, `firstboot`, `beacon`, `status`, `generalise` |
+| `bin/fabric-instance` | the command: `seed-check`, `pair`, `consent`, `firstboot`, `beacon`, `status`, `reset` (forget an unfinished pairing on a person's machine), `generalise` (build VMs only) |
 | `system/` | `fabric-instance-cidata.service` (mounts a seed drive read-only), `fabric-instance-firstboot.service`, `fabric-instance-beacon.service` and `.timer` |
 | `install/fabric-layer.sh` | installs the layer into `/` or an image build's target root; idempotent |
 | `build/make-seed-drive.sh` | writes a `cidata` seed drive for one machine |
@@ -80,8 +80,11 @@ The door key is pinned by the seed: a grant signed by any other key is refused, 
 A local machine binds only when the person at it accepts: at the `pair` prompt, or, while the first-boot unit waits,
 with `sudo fabric-instance consent` once the machine names the account the code was entered for. The code and,
 later, the account (owner id, subject, estate, role) are shown by `sudo fabric-instance status`, in
-`/run/fabric-instance/pairing.txt` and on text consoles (`/etc/issue.d`; Omarchy's graphical greeter does not read it),
-and `fabric-instance pair` prints them in its terminal as soon as they are known. `consent` shows the account and asks
+`/run/fabric-instance/pairing.txt` (root only) and on text consoles (`/etc/issue.d`, redrawn with `agetty --reload`;
+Omarchy's graphical greeter does not read it), and `fabric-instance pair` prints them in its terminal as soon as they
+are known, also when it resumes a waiting request. Both files are root-only, so another local user or an agent cannot
+read the code and race the person to the website. With no answer at `pair`'s prompt (closed input) the machine keeps
+waiting; it never refuses for the person. `consent` shows the account and asks
 on a terminal; without one it needs `--account` with the id the machine names. That consent holds for that one grant: it goes with its request when the request ends, so it never accepts a later code or an
 account the person did not see. The unit never refuses for them.
 

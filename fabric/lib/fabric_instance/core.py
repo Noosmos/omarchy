@@ -368,8 +368,8 @@ def find_secrets(obj: Any, path: str = "$", allow: tuple = ()) -> list:
 
 
 def _door_url_ok(url: str) -> bool:
-    if not isinstance(url, str):
-        return False
+    if not isinstance(url, str) or not url.isprintable() or any(ch.isspace() for ch in url):
+        return False  # the URL is shown to the person: no control characters or spaces
     if url.startswith("https://") and len(url) > 8:
         return True
     # Plain HTTP only to this machine's loopback: the tests' door, never a network door.

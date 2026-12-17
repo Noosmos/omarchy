@@ -319,6 +319,20 @@ class Firstboot:
             except KeyError:
                 self.log("ssh", "skipped", "no-such-user")  # never a root-owned home for a user that does not exist
                 return
+        # Keys only, whatever the image's sshd defaults are: sshd takes the first value it reads and reads the
+        # drop-ins in name order, so 05- comes before Omarchy's 10-omarchy-hardening.conf and Arch's main file. The
+        # seed's keys go in only after the effective settings say keys only, so a sshd that would still take passwords
+        # never gains them.
+        dropin = self.paths.root / SSHD_DROPIN
+        dropin.parent.mkdir(parents=True, exist_ok=True)
+        if not dropin.is_file() or dropin.read_text(encoding="utf-8") != SSHD_HARDENING:
+            dropin.write_text(SSHD_HARDENING, encoding="utf-8")
+        os.chmod(dropin, 0o644)
+        if self.live() and self.runner.which("sshd"):
+            effective = self.runner.output(["sshd", "-T"]).lower()
+            if not all(line in effective.splitlines() for line in SSHD_EXPECT):
+                self.log("ssh", "skipped", "keys-only-unverified")  # no keys added, sshd left as it was
+                return
         home = self.paths.root / "home" / user
         ssh_dir = home / ".ssh"
         ssh_dir.mkdir(parents=True, exist_ok=True)
@@ -333,20 +347,8 @@ class Firstboot:
             write_json(rec, {"user": user, "keys": sorted(set((read_json(rec) or {}).get("keys", []) + add))})
         os.chmod(ssh_dir, 0o700)
         os.chmod(ak, 0o600)
-        # Keys only, whatever the image's sshd defaults are: sshd takes the first value it reads and reads the
-        # drop-ins in name order, so 05- comes before Omarchy's 10-omarchy-hardening.conf and Arch's main file.
-        dropin = self.paths.root / SSHD_DROPIN
-        dropin.parent.mkdir(parents=True, exist_ok=True)
-        if not dropin.is_file() or dropin.read_text(encoding="utf-8") != SSHD_HARDENING:
-            dropin.write_text(SSHD_HARDENING, encoding="utf-8")
-        os.chmod(dropin, 0o644)
         if self.live():
             self.runner.run(["chown", "-R", f"{user}:{user}", str(ssh_dir)], check=False)
-            if self.runner.which("sshd"):
-                effective = self.runner.output(["sshd", "-T"]).lower()
-                if not all(line in effective.splitlines() for line in SSHD_EXPECT):
-                    self.log("ssh", "skipped", "keys-only-unverified")  # sshd stays as it was: never opened unchecked
-                    return
             if self.runner.which("systemctl"):
                 self.runner.run(["systemctl", "enable", "sshd.service"], check=False)
                 # a sshd already running reads the keys-only drop-in only when reloaded
