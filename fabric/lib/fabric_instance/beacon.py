@@ -5,6 +5,8 @@ may change the cadence and the desired state (how pause, read-only and delete re
 """
 from __future__ import annotations
 
+import re
+
 import datetime as _dt
 import platform
 import shutil
@@ -19,11 +21,29 @@ from .door import Door
 STATES = ("provisioning", "active", "paused", "read_only", "moving")
 
 
+SEMVER = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$")
+
+
 def omarchy_version(paths: Paths) -> Optional[str]:
+    """The installed Omarchy release as semver, or None. os-release's VERSION_ID (or BUILD_ID) comes first: on a 4.6.1
+    install /usr/share/omarchy/version still reads `4.0.0.alpha` (seen on the Tart test VM, 17.12), which is neither
+    the release nor semver, so a version file is used only when it is valid semver."""
+    osr = paths.root / "etc/os-release"
+    if osr.is_file():
+        fields = {}
+        for line in osr.read_text(encoding="utf-8", errors="replace").splitlines():
+            k, _, v = line.partition("=")
+            fields[k.strip()] = v.strip().strip('"')
+        if fields.get("ID") == "omarchy":
+            for k in ("VERSION_ID", "BUILD_ID"):
+                if SEMVER.match(fields.get(k, "")):
+                    return fields[k]
     for rel in ("usr/share/omarchy/version", "opt/omarchy/version"):
         p = paths.root / rel
         if p.is_file():
-            return p.read_text(encoding="utf-8").strip()[:40] or None
+            v = p.read_text(encoding="utf-8").strip()[:40]
+            if SEMVER.match(v):
+                return v
     return None
 
 
@@ -41,6 +61,9 @@ def checks(paths: Paths) -> dict:
     seed = read_json(paths.seed_copy) or {}
     out["provisioning-secret-gone"] = "provisioningSecret" not in (seed.get("pairing") or {})
     out["seed-source-gone"] = not paths.etc_seed.exists()
+    dv = read_json(paths.state / "data-volume.json")
+    if dv is not None:
+        out["disk-encrypted"] = dv.get("state") == "encrypted"
     out["firstboot-done"] = (paths.steps / "beacon").exists() or (paths.steps / "done").exists()
     return out
 

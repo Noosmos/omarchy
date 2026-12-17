@@ -364,7 +364,7 @@ def validate_seed(seed: Any, now: Optional[_dt.datetime] = None) -> list:
         p.append(f"schema must be {SEED_SCHEMA}")
     if seed.get("role") != "instance":
         p.append("role must be instance (role node is the estate node layer, not this one)")
-    known = {"schema", "role", "mode", "pairing", "hostname", "agents", "defaultAgent", "ssh", "notes"}
+    known = {"schema", "role", "mode", "pairing", "hostname", "agents", "defaultAgent", "ssh", "dataVolume", "notes"}
     extra = sorted(set(seed) - known)
     if extra:
         p.append("unknown fields: " + ", ".join(extra))
@@ -416,6 +416,17 @@ def validate_seed(seed: Any, now: Optional[_dt.datetime] = None) -> list:
     keys = ssh.get("authorizedKeys", []) if isinstance(ssh, dict) else None
     if not (isinstance(keys, list) and all(isinstance(k, str) and SSH_KEY_RE.match(k) for k in keys)):
         p.append("ssh.authorizedKeys must be a list of public keys")
+    dv = seed.get("dataVolume")
+    if dv is not None:
+        if not isinstance(dv, dict) or sorted(set(dv) - {"device", "sizeGb"}):
+            p.append("dataVolume is an object with device and/or sizeGb")
+        else:
+            dev = dv.get("device")
+            if dev is not None and not (isinstance(dev, str) and re.match(r"^/dev/[a-z][a-z0-9/_-]{1,62}$", dev)):
+                p.append("dataVolume.device must be a block device path under /dev")
+            size = dv.get("sizeGb", 8)
+            if not (isinstance(size, int) and not isinstance(size, bool) and 1 <= size <= 4096):
+                p.append("dataVolume.sizeGb must be an integer from 1 to 4096")
     hits = find_secrets(seed, allow=("$.pairing.provisioningSecret",))
     if hits:
         p.append("credential-shaped values at: " + ", ".join(hits))

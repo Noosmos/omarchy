@@ -19,11 +19,11 @@ from typing import Callable, List, Optional
 
 from . import beacon as beacon_mod
 from . import pairing
-from .core import (DeviceKey, LayerError, Paths, append_jsonl, iso, load_seed, locate_seed, read_json, utcnow,
-                   validate_seed, write_json)
+from .core import (DeviceKey, LayerError, Paths, _secret_file, append_jsonl, iso, load_seed, locate_seed, read_json,
+                   utcnow, validate_seed, write_json)
 from .door import Door
 
-STEPS = ("seed", "identity", "hostname", "ssh", "agents", "pair", "beacon", "done")
+STEPS = ("seed", "identity", "datavolume", "hostname", "ssh", "agents", "pair", "beacon", "done")
 
 
 METADATA_URLS_FILE = "usr/share/fabric-instance/metadata-urls"
@@ -139,6 +139,65 @@ class Firstboot:
             if self.runner.which("ssh-keygen"):
                 self.runner.run(["ssh-keygen", "-A"], check=False)
             self.paths.generic_marker.unlink()
+
+    def step_datavolume(self) -> None:
+        """The per-VM encrypted data volume (LUKS2) where instance state, boards, the memory cache and agent work live.
+
+        A generic image's root is the same in every copy, so it is no confidentiality boundary; this volume is. Its key
+        is 64 random bytes made on this machine, held only in a 0600 file under /run (tmpfs) while the volume is made,
+        enrolled into the machine's TPM2 for unattended unlock at reboot, then destroyed: no copy on disk, in the image,
+        at the door or in a log. Without a TPM2 (or cryptsetup) the volume is deferred: the instance still pairs and
+        beats, and the beacon names the failing check `disk-encrypted`, so no customer content is placed on it.
+        A cloud VM always gets the volume; a local machine (whose Omarchy disk is already encrypted) only on request.
+        """
+        dv = self.seed.get("dataVolume")
+        if dv is None and self.seed.get("mode") != "cloud":
+            return
+        dv = dv or {}
+        record = self.paths.state / "data-volume.json"
+        if (read_json(record) or {}).get("state") == "encrypted":
+            return
+        missing = [t for t in ("cryptsetup", "systemd-cryptenroll", "mkfs.btrfs") if not self.runner.which(t)]
+        tpm = (self.paths.root / "dev/tpmrm0").exists()
+        if missing or not tpm:
+            reason = "no-tpm2" if not missing else "missing:" + ",".join(missing)
+            write_json(record, {"state": "deferred", "reason": reason, "at": iso(self.now())})
+            self.log("datavolume", "deferred", reason)
+            return
+        target = dv.get("device") or "/var/lib/fabric-data.img"
+        mount = self.paths.state / "data"
+        keyfile = self.paths.run_dir / "data-volume.key"
+        if keyfile.exists():  # a key left by an interrupted run opens nothing: the volume is made again below
+            keyfile.unlink()
+        try:
+            _secret_file(keyfile, 64)  # 64 random bytes, 0600 in a 0700 folder on tmpfs
+            r = self.runner.run
+            if not dv.get("device"):
+                r(["fallocate", "-l", f"{int(dv.get('sizeGb', 8))}G", target])
+            r(["cryptsetup", "luksFormat", "--type", "luks2", "--batch-mode", "--key-file", str(keyfile), target])
+            r(["systemd-cryptenroll", "--unlock-key-file", str(keyfile), "--tpm2-device", "auto",
+               "--tpm2-pcrs", "7", target])
+            r(["cryptsetup", "open", "--key-file", str(keyfile), target, "fabric-data"])
+            r(["mkfs.btrfs", "-q", "-L", "fabric-data", "/dev/mapper/fabric-data"])
+        finally:
+            if keyfile.exists():
+                with open(keyfile, "r+b") as fh:
+                    fh.write(b"\0" * 64)
+                keyfile.unlink()
+        etc = self.paths.root / "etc"
+        etc.mkdir(parents=True, exist_ok=True)
+        lines = {"crypttab": f"fabric-data {target} none luks,tpm2-device=auto,nofail",
+                 "fstab": "/dev/mapper/fabric-data /var/lib/fabric-instance/data btrfs noatime,compress=zstd:1,nofail 0 0"}
+        for name, line in lines.items():
+            f = etc / name
+            have = f.read_text(encoding="utf-8").splitlines() if f.exists() else []
+            if line not in have:
+                with open(f, "a", encoding="utf-8") as fh:
+                    fh.write(line + "\n")
+        mount.mkdir(parents=True, exist_ok=True)
+        os.chmod(mount, 0o700)
+        self.runner.run(["mount", "/var/lib/fabric-instance/data"], check=False)
+        write_json(record, {"state": "encrypted", "target": target, "unlock": "tpm2", "at": iso(self.now())})
 
     def step_hostname(self) -> None:
         host = self.seed.get("hostname")

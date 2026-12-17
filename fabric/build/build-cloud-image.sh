@@ -14,9 +14,9 @@
 # Host: Linux with /dev/kvm, qemu-system-<arch>, qemu-img, ssh. A host without them gets exit 3 and the reason.
 # --plan prints the steps and the host check and changes nothing.
 #
-# What a built image still lacks (fabric/docs/design.md, security floors): each VM must get its own LUKS volume key on first
-# boot (the image's key file is the same in every copy). Until that first-boot step ships, provider-level disk
-# encryption is the at-rest protection and the image is for test VMs only.
+# The root of a generic image is the same in every copy (and so is its LUKS key file), so it is no confidentiality
+# boundary: first boot makes each VM its own LUKS2 data volume with a TPM2-held key (firstboot step datavolume). Order
+# VMs with a vTPM; without one the volume is deferred and the beacon reports `disk-encrypted` failing.
 set -euo pipefail
 
 iso="" iso_repo="" out="" arch="$(uname -m)" format=qcow2 port=2222 plan=0
@@ -57,7 +57,7 @@ build-cloud-image plan (arch $arch, format $format)
   2. upstream harness: $iso_repo/bin/omarchy-iso-test $iso --keep-running --port $port --no-preview
      (installs unattended, unlocks, authorises its SSH key, runs the acceptance suite, keeps the VM up)
   3. copy fabric/ over SSH; sudo fabric/install/fabric-layer.sh --enable; layer user drop-in for the harness user
-  4. Passwordless Login on (omarchy-security-passwordless-login __enable always), read back with --active;
+  4. Passwordless Login on (omarchy-[setup-]security-passwordless-login __enable always), read back with --active;
      the harness passphrase slot stays until the per-VM rekey step ships (fabric/docs/design.md floor S2: test VMs only)
   5. sudo fabric-instance generalise; remove the build SSH key and shell history; lock the build password
   6. poweroff; qemu-img convert the run overlay to one $format file in $out
@@ -104,8 +104,10 @@ ssh_vm "sudo mkdir -p /etc/systemd/system/fabric-instance-firstboot.service.d &&
 
 echo "[4] boot with nobody at the console"
 # The harness passphrase is upstream's public test value; it is replaced here and must never open a shipped disk.
-ssh_vm 'printf "%s\0" omarchy | sudo omarchy-security-passwordless-login __enable always'
-ssh_vm 'sudo omarchy-security-passwordless-login --active'
+# Release 4.6.1 names it omarchy-setup-security-passwordless-login; upstream quattro renamed it (seen 17.12).
+pl='$(command -v omarchy-security-passwordless-login || command -v omarchy-setup-security-passwordless-login)'
+ssh_vm "printf '%s\0' omarchy | sudo $pl __enable always"
+ssh_vm "sudo $pl --active"
 
 echo "[5] generalise"
 ssh_vm 'sudo fabric-instance generalise && sudo rm -rf /tmp/fabric-layer && rm -f ~/.bash_history && sudo passwd -l omarchy >/dev/null'

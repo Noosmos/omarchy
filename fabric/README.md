@@ -28,7 +28,7 @@ Every Fabric file lives under `fabric/`, so upstream Omarchy merges into this fo
 
 | Path | What it is |
 | --- | --- |
-| `lib/fabric_instance/` | the layer (Python standard library only): seed checks, the device keys (Ed25519 per RFC 8032 and X25519 per RFC 7748, pure Python), the pairing client, the signed beacon, the resumable first boot |
+| `lib/fabric_instance/` | the layer (Python standard library only): seed checks, the device keys (Ed25519 per RFC 8032 and X25519 per RFC 7748, pure Python), the pairing client, the signed beacon, the resumable first boot (seed, identity, encrypted data volume, hostname, SSH, agents, pairing, beacon) |
 | `bin/fabric-instance` | the command: `seed-check`, `pair`, `firstboot`, `beacon`, `status`, `generalise` |
 | `system/` | `fabric-instance-cidata.service` (mounts a seed drive read-only), `fabric-instance-firstboot.service`, `fabric-instance-beacon.service` and `.timer` |
 | `install/fabric-layer.sh` | installs the layer into `/` or an image build's target root; idempotent |
@@ -60,9 +60,15 @@ image lists in `/usr/share/fabric-instance/metadata-urls`).
   "hostname": "studio-vm-1",
   "agents": ["claude", "codex"],
   "defaultAgent": "claude",
-  "ssh": {"authorizedKeys": ["ssh-ed25519 AAAA... person@laptop"]}
+  "ssh": {"authorizedKeys": ["ssh-ed25519 AAAA... person@laptop"]},
+  "dataVolume": {"sizeGb": 8}
 }
 ```
+
+`dataVolume` (optional; a cloud VM always gets one, a local machine only when asked) names a block `device` or a
+`sizeGb` for a file-backed volume. First boot makes it LUKS2 with a key generated on the machine, enrolls that key
+into the TPM2 so the volume opens at an unattended reboot, and destroys the key file. A VM without a TPM2 still pairs
+and beats, with the volume deferred and the beacon check `disk-encrypted` failing, so no customer content goes on it.
 
 The image holds no secret. A cloud seed holds one, the order's provisioning secret: it travels only in the
 `Authorization: Provision` header of the pairing request (never in a body), the door keeps only its SHA-256 and drops

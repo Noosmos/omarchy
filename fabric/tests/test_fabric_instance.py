@@ -429,6 +429,132 @@ class BuildScriptsTest(unittest.TestCase):
         door.close()
 
 
+class DataVolumeTest(unittest.TestCase):
+    """The per-VM encrypted data volume: made with a TPM2-held key, deferred and reported without one."""
+
+    def setUp(self):
+        self.r = Root()
+
+    def tearDown(self):
+        self.r.close()
+
+    def test_cloud_vm_with_tpm2_gets_an_encrypted_volume_and_no_key_stays(self):
+        with FakeDoor() as door:
+            seed = seed_for(door, "cloud", secret=new_secret())
+            self.r.put_seed(seed)
+            (self.r.root / "dev").mkdir(parents=True, exist_ok=True)
+            (self.r.root / "dev/tpmrm0").write_text("")
+            runner = DryRunner(present={"cryptsetup", "systemd-cryptenroll", "mkfs.btrfs"})
+            self.assertEqual(fb(self.r, runner=runner).run()["code"], "pairing_timeout")
+            door.confirm_cloud(seed["pairing"]["cloudId"])
+            res = fb(self.r, runner=DryRunner(present={"cryptsetup", "systemd-cryptenroll", "mkfs.btrfs"})).run()
+            self.assertEqual(res["state"], "done", res)
+            heads = [c[0] for c in runner.calls]
+            order = ["fallocate", "cryptsetup", "systemd-cryptenroll", "cryptsetup", "mkfs.btrfs", "mount"]
+            pos = [heads.index(order[0])]
+            for name in order[1:]:
+                pos.append(heads.index(name, pos[-1] + 1))
+            self.assertEqual(pos, sorted(pos))
+            enroll = runner.calls[heads.index("systemd-cryptenroll")]
+            self.assertIn("--tpm2-device", enroll)
+            self.assertFalse((self.r.root / "run/fabric-instance/data-volume.key").exists())
+            self.assertEqual(read_json(self.r.paths.state / "data-volume.json")["state"], "encrypted")
+            self.assertIn("tpm2-device=auto", (self.r.root / "etc/crypttab").read_text())
+            self.assertIn("/var/lib/fabric-instance/data", (self.r.root / "etc/fstab").read_text())
+            body = beacon_mod.build(self.r.paths, DeviceKey.load_or_create(self.r.paths.device_key,
+                                                                           self.r.paths.kem_key))
+            self.assertNotIn("disk-encrypted", body["checks"]["failing"])
+            # A second run changes nothing (resumable and idempotent).
+            again = DryRunner(present={"cryptsetup", "systemd-cryptenroll", "mkfs.btrfs"})
+            fb(self.r, runner=again).run()
+            self.assertEqual(again.calls, [])
+            self.assertEqual(len((self.r.root / "etc/crypttab").read_text().splitlines()), 1)
+
+    def test_cloud_vm_without_tpm2_defers_and_the_beacon_says_so(self):
+        with FakeDoor() as door:
+            seed = seed_for(door, "cloud", secret=new_secret())
+            self.r.put_seed(seed)
+            runner = DryRunner(present={"cryptsetup", "systemd-cryptenroll", "mkfs.btrfs"})
+            self.assertEqual(fb(self.r, runner=runner).run()["code"], "pairing_timeout")
+            door.confirm_cloud(seed["pairing"]["cloudId"])
+            res = fb(self.r, runner=DryRunner(present={"cryptsetup", "systemd-cryptenroll", "mkfs.btrfs"})).run()
+            self.assertEqual(res["state"], "done", res)
+            self.assertNotIn("cryptsetup", [c[0] for c in runner.calls])
+            rec = read_json(self.r.paths.state / "data-volume.json")
+            self.assertEqual((rec["state"], rec["reason"]), ("deferred", "no-tpm2"))
+            body = beacon_mod.build(self.r.paths, DeviceKey.load_or_create(self.r.paths.device_key,
+                                                                           self.r.paths.kem_key))
+            self.assertIn("disk-encrypted", body["checks"]["failing"])
+
+    def test_local_machine_gets_no_volume_unless_asked(self):
+        with FakeDoor() as door:
+            self.r.put_seed(seed_for(door))
+            (self.r.paths.state).mkdir(parents=True, exist_ok=True)
+            (self.r.paths.state / "consent").write_text("yes")
+            fb(self.r, runner=DryRunner()).run()
+            self.assertIsNone(read_json(self.r.paths.state / "data-volume.json"))
+
+    def test_seed_data_volume_checks(self):
+        with FakeDoor() as door:
+            good = seed_for(door, "cloud", secret=new_secret(), dataVolume={"device": "/dev/vdb"})
+            self.assertEqual(validate_seed(good), [])
+            for bad in ({"device": "vdb"}, {"sizeGb": 0}, {"sizeGb": True}, {"size": 8}, "big"):
+                seed = seed_for(door, "cloud", secret=new_secret(), dataVolume=bad)
+                self.assertTrue(any("dataVolume" in x for x in validate_seed(seed)), bad)
+
+
+class ImageVersionTest(unittest.TestCase):
+    def test_os_release_wins_and_only_semver_is_reported(self):
+        r = Root()
+        try:
+            (r.root / "etc").mkdir(parents=True, exist_ok=True)
+            (r.root / "usr/share/omarchy").mkdir(parents=True)
+            (r.root / "usr/share/omarchy/version").write_text("4.0.0.alpha\n")
+            self.assertIsNone(beacon_mod.omarchy_version(r.paths))
+            (r.root / "etc/os-release").write_text('NAME="Omarchy"\nID=omarchy\nBUILD_ID="4.6.1"\nVERSION_ID="4.6.1"\n')
+            self.assertEqual(beacon_mod.omarchy_version(r.paths), "4.6.1")
+            (r.root / "etc/os-release").write_text('ID=arch\nVERSION_ID="9.9.9"\n')
+            (r.root / "usr/share/omarchy/version").write_text("4.7.0\n")
+            self.assertEqual(beacon_mod.omarchy_version(r.paths), "4.7.0")
+        finally:
+            r.close()
+
+
+class GeneraliseTest(unittest.TestCase):
+    def test_a_paired_build_vm_generalises_into_a_clean_image(self):
+        r = Root()
+        try:
+            with FakeDoor() as door:
+                seed = seed_for(door, "cloud", secret=new_secret())
+                r.put_seed(seed)
+                (r.root / "dev").mkdir(parents=True, exist_ok=True)
+                (r.root / "dev/tpmrm0").write_text("")
+                tools = {"cryptsetup", "systemd-cryptenroll", "mkfs.btrfs"}
+                fb(r, runner=DryRunner(present=tools)).run()
+                door.confirm_cloud(seed["pairing"]["cloudId"])
+                self.assertEqual(fb(r, runner=DryRunner(present=tools)).run()["state"], "done")
+            (r.root / "etc/fstab").write_text("UUID=1 / btrfs defaults 0 0\n" + (r.root / "etc/fstab").read_text())
+            timer = r.root / "etc/systemd/system/timers.target.wants/fabric-instance-beacon.timer"
+            timer.parent.mkdir(parents=True, exist_ok=True)
+            timer.symlink_to("/usr/lib/systemd/system/fabric-instance-beacon.timer")
+            rc = subprocess.run([str(LAYER / "bin/fabric-instance"), "--root", str(r.root), "generalise"],
+                                capture_output=True, text=True).returncode
+            self.assertEqual(rc, 0)
+            for name in ("device-key.seed", "kem-key.private", "instance.json", "grant.json", "seed.json",
+                         "data-volume.json"):
+                self.assertFalse((r.paths.state / name).exists(), name)
+            self.assertEqual(list(r.paths.steps.iterdir()), [])
+            self.assertNotIn("fabric-data", (r.root / "etc/crypttab").read_text())
+            self.assertEqual((r.root / "etc/fstab").read_text(), "UUID=1 / btrfs defaults 0 0\n")
+            self.assertTrue((r.root / "etc/systemd/system/multi-user.target.wants/"
+                                      "fabric-instance-firstboot.service").is_symlink())
+            self.assertFalse(timer.is_symlink())
+            self.assertFalse((r.root / "etc/systemd/system/fabric-instance-beacon.timer.d/10-cadence.conf").exists())
+            self.assertTrue(r.paths.generic_marker.exists())
+        finally:
+            r.close()
+
+
 class MetadataSeedTest(unittest.TestCase):
     def test_seed_from_link_local_user_data_only(self):
         import http.server
