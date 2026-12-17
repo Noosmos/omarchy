@@ -56,11 +56,12 @@ build-cloud-image plan (arch $arch, format $format)
   1. check inputs: the ISO's .sha256 beside it, the omarchy-iso checkout's commit recorded
   2. upstream harness: $iso_repo/bin/omarchy-iso-test $iso --keep-running --port $port --no-preview
      (installs unattended, unlocks, authorises its SSH key, runs the acceptance suite, keeps the VM up)
-  3. copy fabric/ over SSH; sudo fabric/install/fabric-layer.sh --enable; layer user drop-in for the harness user
+  3. copy fabric/ over SSH; as root fabric/install/fabric-layer.sh --enable; layer user drop-in for the harness user
   4. Passwordless Login on (omarchy-[setup-]security-passwordless-login __enable always), read back with --active;
      the harness passphrase slot stays until the per-VM rekey step ships (fabric/docs/design.md floor S2: test VMs only)
-  5. sudo fabric-instance generalise; remove the build SSH key and shell history; lock the build password
-  6. poweroff; qemu-img convert the run overlay to one $format file in $out
+  5. one root shell: fabric-instance generalise; remove the build SSH key and shell history; disable the harness's
+     sshd and its firewall rule (a clone opens SSH only for its seed's keys); lock the build password; power off
+  6. wait until QEMU has exited; qemu-img convert the run overlay to one $format file in $out
   7. write $out/SHA256SUMS and $out/image-build.json (layer commit, omarchy-iso commit, ISO sha256, artifact
      sha256 and size): the release step turns it into image-manifest/1 and signs it by key name, never here
 PLAN
@@ -89,30 +90,42 @@ fi
 [[ ! -e $out ]] || { echo "build-cloud-image: $out exists" >&2; exit 1; }
 mkdir -p "$out"
 
-base_dir="${OMARCHY_ISO_TEST_DIR:-$HOME/.cache/omarchy-iso-test}"
+# Where upstream's harness keeps its runs and its SSH key (omarchy-iso-test: BASE_DIR="$REPO_DIR/test-runs/$BASE_NAME",
+# BASE_NAME = the ISO's name plus "-encrypted" for the default keyboard and hardware this script uses).
+base_dir="${OMARCHY_ISO_TEST_DIR:-$iso_repo/test-runs/$(basename "$iso" .iso)-encrypted}"
 key="$base_dir/id_ed25519"
 guest_user=omarchy
+# The harness's guest password, upstream's public test value (omarchy-iso-test GUEST_PASSWORD). It is locked in step 5
+# and never opens a shipped image.
+guest_password=omarchy
 ssh_vm() { ssh -i "$key" -p "$port" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR "$guest_user@127.0.0.1" "$@"; }
+# One root shell per call: the guest's sudo asks for the password, as the harness itself feeds it.
+root_vm() { ssh_vm "echo $guest_password | sudo -S -p '' bash -c $(printf %q "$1")"; }
 
 echo "[2] upstream harness: install and keep the VM running"
 "$iso_repo/bin/omarchy-iso-test" "$iso" --keep-running --port "$port" --no-preview
+[[ -f $key ]] || { echo "build-cloud-image: no harness key at $key (set OMARCHY_ISO_TEST_DIR)" >&2; exit 1; }
 
 echo "[3] layer"
 tar -C "$layer/.." -cf - fabric | ssh_vm 'rm -rf /tmp/fabric-layer && mkdir /tmp/fabric-layer && tar -C /tmp/fabric-layer -xf -'
-ssh_vm 'sudo bash /tmp/fabric-layer/fabric/install/fabric-layer.sh --enable'
-ssh_vm "sudo mkdir -p /etc/systemd/system/fabric-instance-firstboot.service.d && printf '[Service]\nEnvironment=FABRIC_INSTANCE_USER=$guest_user\n' | sudo tee /etc/systemd/system/fabric-instance-firstboot.service.d/10-user.conf >/dev/null"
+root_vm 'bash /tmp/fabric-layer/fabric/install/fabric-layer.sh --enable'
+root_vm "mkdir -p /etc/systemd/system/fabric-instance-firstboot.service.d && printf '[Service]\nEnvironment=FABRIC_INSTANCE_USER=$guest_user\n' >/etc/systemd/system/fabric-instance-firstboot.service.d/10-user.conf"
 
 echo "[4] boot with nobody at the console"
 # The harness passphrase is upstream's public test value; it is replaced here and must never open a shipped disk.
 # Release 4.6.1 names it omarchy-setup-security-passwordless-login; upstream quattro renamed it (seen 17.12).
 pl='$(command -v omarchy-security-passwordless-login || command -v omarchy-setup-security-passwordless-login)'
-ssh_vm "printf '%s\0' omarchy | sudo $pl __enable always"
-ssh_vm "sudo $pl --active"
+root_vm "printf '%s\0' omarchy | $pl __enable always"
+root_vm "$pl --active"
 
 echo "[5] generalise"
-ssh_vm 'sudo fabric-instance generalise && sudo rm -rf /tmp/fabric-layer && rm -f ~/.bash_history && sudo passwd -l omarchy >/dev/null'
-ssh_vm 'sed -i "/omarchy-iso-test/d" ~/.ssh/authorized_keys'
-ssh_vm 'sudo systemctl poweroff' || true  # the connection drops as the VM goes down
+# Everything as one root shell, because the last steps lock the password that sudo needs: the clone opens SSH only
+# when its own seed brings keys (firstboot step ssh), so the harness's sshd and its firewall rule go too.
+root_vm "fabric-instance generalise && rm -rf /tmp/fabric-layer /home/$guest_user/.bash_history \
+  && sed -i '/omarchy-iso-test/d' /home/$guest_user/.ssh/authorized_keys \
+  && systemctl disable sshd.service \
+  && { ufw --force delete allow from 10.0.2.2 to any port 22 proto tcp || true; } \
+  && passwd -l $guest_user >/dev/null && systemctl --no-block poweroff" || true  # the connection drops as it goes down
 
 echo "[6] capture"
 run_dir="$(ls -td "$base_dir"/runs/*/ | head -n1)"

@@ -1,9 +1,11 @@
 #!/bin/bash
 # fabric-instance: the Fabric instance layer's command (see fabric/README.md).
 # Runs the layer's Python package in isolated mode (-I) so no file in the working folder can shadow it.
-lib=/usr/lib/fabric-instance
+# The package beside this script wins (a checkout runs its own code, never an older installed copy); the installed
+# /usr/bin/fabric-instance has none beside it and uses /usr/lib/fabric-instance.
+lib="$(cd "$(dirname "${BASH_SOURCE[0]}")/../lib" 2>/dev/null && pwd)"
 if [[ ! -d $lib/fabric_instance ]]; then
-  lib="$(cd "$(dirname "${BASH_SOURCE[0]}")/../lib" && pwd)"
+  lib=/usr/lib/fabric-instance
 fi
 exec /usr/bin/env -i PATH="/usr/local/sbin:/usr/local/bin:/usr/bin:/usr/sbin:/bin:/sbin" \
   FABRIC_INSTANCE_ROOT="${FABRIC_INSTANCE_ROOT:-}" FABRIC_INSTANCE_SEED_DIRS="${FABRIC_INSTANCE_SEED_DIRS:-}" \

@@ -126,7 +126,8 @@ def main(argv=None) -> int:
             for f in (paths.device_key, paths.kem_key, paths.instance, paths.pending, paths.seed_copy,
                       paths.state / "grant.json", paths.state / "consent", paths.state / "data-volume.json",
                       paths.state / "machine-salt", paths.state / "sent-nonces.json",
-                      paths.state / "ssh-keys-added.json", paths.journal, paths.issue,
+                      paths.state / "ssh-keys-added.json", paths.state / "pairing-failed.json", paths.etc_seed,
+                      paths.journal, paths.issue,
                       paths.root / "var/lib/fabric-data.img"):
                 if f.exists():
                     f.unlink()

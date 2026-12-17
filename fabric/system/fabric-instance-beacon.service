@@ -12,5 +12,5 @@ UMask=0077
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
-ReadWritePaths=/var/lib/fabric-instance
+ReadWritePaths=/var/lib/fabric-instance -/etc/systemd/system/fabric-instance-beacon.timer.d
 PrivateTmp=yes

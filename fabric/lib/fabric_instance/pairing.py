@@ -71,12 +71,30 @@ def _rotate_keys(paths: Paths, seed: dict) -> None:
             f.unlink()
 
 
-def _abandon(paths: Paths, seed: dict) -> None:
+# A cloud VM may ask again only after a lost request or an unreachable door. Any other refusal is final for its order
+# (the door failed, contested, expired or refused the cloud): it is recorded and the provisioning secret is never sent
+# again; the platform makes a replacement cloud with a new seed.
+CLOUD_RETRYABLE = {"pairing_lost", "door_unreachable", "conflict", "http_429", "slow_down"}
+CLOUD_FAILED = "pairing-failed.json"
+
+
+def _abandon(paths: Paths, seed: dict, code: str = "") -> None:
     for f in (paths.pending, paths.state / "grant.json"):
         if f.exists():
             f.unlink()
     clear_code(paths)
     _rotate_keys(paths, seed)
+    if seed["mode"] == "cloud" and code not in CLOUD_RETRYABLE:
+        write_json(paths.state / CLOUD_FAILED, {"code": code or "refused", "at": iso(utcnow())})
+        drop_secret(paths)
+
+
+def drop_secret(paths: Paths) -> None:
+    """The provisioning secret is single use: once the claim is made or refused for good, the machine's copy goes."""
+    seed = read_json(paths.seed_copy)
+    if seed and "provisioningSecret" in (seed.get("pairing") or {}):
+        seed["pairing"].pop("provisioningSecret", None)
+        write_json(paths.seed_copy, seed)
 
 
 def start(paths: Paths, seed: dict, door: Door, key: DeviceKey, now: Optional[_dt.datetime] = None,
@@ -109,7 +127,7 @@ def start(paths: Paths, seed: dict, door: Door, key: DeviceKey, now: Optional[_d
         answer = door.request(key.sign(body), provision_secret=secret)
     except LayerError as exc:
         if exc.code != "door_unreachable":  # a definite refusal: nothing is pending at the door
-            _abandon(paths, seed)
+            _abandon(paths, seed, exc.code)
         raise
     rid = answer.get("requestId")
     if rid not in (None, body["requestId"]):
@@ -186,14 +204,14 @@ def finish(paths: Paths, seed: dict, door: Door, key: DeviceKey, *, sleep: Calla
             ans = door.poll(pending["requestId"])
         except LayerError as exc:
             if exc.code in ("not_found", "http_404"):  # the door never got the request: the next run asks anew
-                _abandon(paths, seed)
+                _abandon(paths, seed, "pairing_lost")
                 raise LayerError("pairing_lost", "the door holds no such request; the next run asks again")
             raise
         state = ans["state"]
         if state == "granted":
             break
         if state in ("denied", "expired"):
-            _abandon(paths, seed)
+            _abandon(paths, seed, f"pairing_{state}")
             raise LayerError(f"pairing_{state}", "the door did not grant this request; the next run asks again")
         interval = max(interval, float(ans.get("pollAfterSeconds") or interval))
         if state == "slow_down":
@@ -203,8 +221,16 @@ def finish(paths: Paths, seed: dict, door: Door, key: DeviceKey, *, sleep: Calla
         sleep(interval)
         waited += interval
     grant = ans["grant"]
-    check_grant(paths, grant, seed, key, pending, now())
+    try:
+        check_grant(paths, grant, seed, key, pending, now())
+    except LayerError as exc:
+        if exc.code == "grant_expired":  # the door answers this request with nothing else now: start over
+            _abandon(paths, seed, "grant_expired")
+        raise
     accepted = seed["mode"] == "cloud" or bool(consent(grant))
+    if parse_iso(grant["expiresAt"]) <= now():  # the person took longer than the grant lives
+        _abandon(paths, seed, "grant_expired")
+        raise LayerError("grant_expired", "the grant expired before it was accepted; the next run asks again")
     write_json(paths.state / "grant.json", grant)  # sealed items stay sealed to the KEM key
     pending["ack"] = {"grantId": grant["grantId"], "localInstanceId": new_ulid(now()), "accepted": accepted}
     write_json(paths.pending, pending)
@@ -214,11 +240,16 @@ def finish(paths: Paths, seed: dict, door: Door, key: DeviceKey, *, sleep: Calla
 def _acknowledge(paths: Paths, seed: dict, door: Door, key: DeviceKey, pending: dict,
                  now: Callable[[], _dt.datetime]) -> dict:
     a = pending["ack"]
-    door.ack(pending["requestId"], key.sign({"schema": "pairing-ack/1", "requestId": pending["requestId"],
-                                             "grantId": a["grantId"], "localInstanceId": a["localInstanceId"],
-                                             "accepted": a["accepted"], "at": iso(now())}))
+    try:
+        door.ack(pending["requestId"], key.sign({"schema": "pairing-ack/1", "requestId": pending["requestId"],
+                                                 "grantId": a["grantId"], "localInstanceId": a["localInstanceId"],
+                                                 "accepted": a["accepted"], "at": iso(now())}))
+    except LayerError as exc:
+        if exc.code != "door_unreachable":  # the door refused the ack for good (expired, gone): start over
+            _abandon(paths, seed, "ack_" + exc.code)
+        raise
     if not a["accepted"]:
-        _abandon(paths, seed)
+        _abandon(paths, seed, "consent_refused")
         raise LayerError("consent_refused", "the person at this machine refused the binding")
     grant = read_json(paths.state / "grant.json")
     if not grant or grant.get("grantId") != a["grantId"]:

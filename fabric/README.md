@@ -86,10 +86,10 @@ keys, because the door uses a device key for one pairing only. A cloud VM keeps 
 
 | Step | Machine | Door |
 | --- | --- | --- |
-| 1 | makes an Ed25519 device key and an X25519 key (0600) and sends `pairing-request/1`, self-signed, with a fresh ULID and a 32-byte nonce | checks the self-signature, the clock (300 s), that the key and nonce are new; a cloud request also checks the Provision secret against its order |
+| 1 | makes an Ed25519 device key and an X25519 key (0600) and sends `pairing-request/1`, self-signed, with a fresh ULID and a 32-byte nonce | checks the self-signature, the clock (300 s), that the key and nonce are new and the key was never used for another pairing; a cloud request also checks the Provision secret against its order |
 | 2 | derives the code: 40 bits of SHA-256(`fabric-pair-code/1`, 0x00, key, nonce) in Crockford base32, `XXXX-XXXX`; shows it with the key fingerprint on the login screen | derives the same code, so a relay that swaps the key changes the code |
 | 3 | polls with `fabric-call/1` signed headers at the door's pace | the person confirms: types the code (local) or presses confirm on the order (cloud) |
-| 4 | gets `pairing-grant/1`; checks the pinned door signature, the request, key, key id and nonce echoes, `oneTime`, a lifetime of at most 300 s, the mode | |
+| 4 | gets `pairing-grant/1`; checks the pinned door signature, the request, key, key id and nonce echoes, `oneTime`, a lifetime of at most 900 s (local) or 24 hours (cloud), no sealed items yet, the mode | |
 | 5 | local mode: asks the person at the machine to accept the binding (`fabric-instance pair`, or a `consent` file placed by them); acknowledges once | marks the grant consumed; a second read answers 410 |
 | 6 | sends `instance-beacon/1` (counts and slugs only) on the grant's cadence | answers the desired state and cadence: pause, read-only and delete reach the machine this way |
 

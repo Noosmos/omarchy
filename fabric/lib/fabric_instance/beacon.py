@@ -55,7 +55,7 @@ def _running(name: str) -> bool:
     return subprocess.run([pgrep, "-x", name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
 
 
-def checks(paths: Paths) -> dict:
+def checks(paths: Paths, mounted: Callable[[str], bool] = os.path.ismount) -> dict:
     """Named local checks, each true or false; the beacon carries their counts and the failing names."""
     out = {}
     out["device-key-private"] = paths.device_key.is_file() and not (paths.device_key.stat().st_mode & 0o077)
@@ -64,13 +64,15 @@ def checks(paths: Paths) -> dict:
     out["seed-source-gone"] = not paths.etc_seed.exists()
     dv = read_json(paths.state / "data-volume.json")
     if dv is not None:
-        out["disk-encrypted"] = dv.get("state") == "encrypted"
+        # the record says how first boot left it; after a reboot whose TPM2 unlock failed (`nofail` hides it) the state
+        # folder is a plain folder on the shared root, so the volume must also be mounted now
+        out["disk-encrypted"] = dv.get("state") == "encrypted" and mounted(str(paths.state / "data"))
     out["firstboot-done"] = (paths.steps / "beacon").exists() or (paths.steps / "done").exists()
     return out
 
 
 def build(paths: Paths, key: DeviceKey, *, running: Callable[[str], bool] = _running,
-          now: Optional[_dt.datetime] = None) -> dict:
+          now: Optional[_dt.datetime] = None, mounted: Callable[[str], bool] = os.path.ismount) -> dict:
     local = read_json(paths.instance)
     if not local:
         raise LayerError("not_paired", "no instance record yet")
@@ -78,7 +80,7 @@ def build(paths: Paths, key: DeviceKey, *, running: Callable[[str], bool] = _run
     agents = seed.get("agents", [])
     cad = int(local.get("cadenceSeconds") or CADENCE_DEFAULT)
     cad = min(max(cad, CADENCE_MIN), CADENCE_MAX)
-    res = checks(paths)
+    res = checks(paths, mounted)
     state = local.get("state") if local.get("state") in STATES else "provisioning"
     preset = local.get("factoryPreset")
     body = {"schema": "instance-beacon/1", "instanceId": local["instanceId"], "seq": int(local.get("seq", 0)) + 1,
@@ -136,11 +138,14 @@ def send(paths: Paths, key: DeviceKey, door: Optional[Door] = None, **kw) -> dic
     elif msg["state"] == "provisioning" and ans.get("accepted"):
         local["state"] = "active"
     cad = ans.get("cadenceSeconds")
-    cadence_changed = False
     if isinstance(cad, int) and CADENCE_MIN <= cad <= CADENCE_MAX:
         local["cadenceSeconds"] = cad
-        if (paths.root / CADENCE_DROPIN).exists():  # the timer is ours: follow the door's cadence
-            cadence_changed = write_cadence(paths, cad)
-    write_json(paths.instance, local)
+    write_json(paths.instance, local)  # the door's answer is kept before anything else can fail
+    cadence_changed = False
+    if isinstance(local.get("cadenceSeconds"), int) and (paths.root / CADENCE_DROPIN).exists():
+        try:  # the timer is ours: follow the door's cadence
+            cadence_changed = write_cadence(paths, local["cadenceSeconds"])
+        except OSError:
+            cadence_changed = False  # a read-only /etc keeps the old interval; the beacon itself went through
     return {"sent": msg["seq"], "accepted": bool(ans.get("accepted")), "state": local["state"],
             "cadenceSeconds": local.get("cadenceSeconds"), "cadenceChanged": cadence_changed}

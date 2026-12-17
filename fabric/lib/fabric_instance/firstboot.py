@@ -89,7 +89,15 @@ class Firstboot:
         self.seed: Optional[dict] = None
         # Local mode needs the person at the machine to accept the binding before the ack: interactively through
         # `fabric-instance pair`, or unattended by a `consent` file they placed. Cloud mode needs none (the order fixed it).
-        self.consent = consent or (lambda grant: (self.paths.state / "consent").exists())
+        self.consent = consent or self._consent_file
+
+    def _consent_file(self, grant: dict) -> bool:
+        """An unattended local consent the person placed: good for one binding only, so it is used up here."""
+        f = self.paths.state / "consent"
+        if not f.exists():
+            return False
+        f.unlink()
+        return True
 
     # -- bookkeeping
     def done(self, step: str) -> bool:
@@ -116,6 +124,13 @@ class Firstboot:
     # -- steps
     def step_seed(self) -> None:
         src = locate_seed(self.paths)
+        label = self.paths.root / "dev/disk/by-label/cidata"
+        if src is None and label.exists() and str(self.paths.root) == "/":
+            # the seed drive appeared after the cidata unit's one-time check: mount it now, read-only
+            target = self.paths.run_dir / "cidata"
+            target.mkdir(parents=True, exist_ok=True)
+            self.runner.run(["mount", "-o", "ro,nosuid,nodev,noexec", str(label), str(target)], check=False)
+            src = locate_seed(self.paths)
         if src is None:
             doc = fetch_metadata_seed(self.paths)
             if doc is None:
@@ -183,6 +198,11 @@ class Firstboot:
             return
         target = dv.get("device") or "/var/lib/fabric-data.img"
         mount = self.paths.state / "data"
+        if dv.get("device") and not self._device_is_blank(dv["device"]):
+            # a seed never formats a disk that holds anything: a signature, a partition table or a mount
+            write_json(record, {"state": "deferred", "reason": "device-not-blank", "at": iso(self.now())})
+            self.log("datavolume", "deferred", "device-not-blank")
+            return
         keyfile = self.paths.run_dir / "private" / "data-volume.key"
         if keyfile.exists():  # a key left by an interrupted run opens nothing: the volume is made again below
             keyfile.unlink()
@@ -228,6 +248,14 @@ class Firstboot:
             self.log("datavolume", "deferred", "not-mounted")
             return
         write_json(record, {"state": "encrypted", "target": target, "unlock": "tpm2", "at": iso(self.now())})
+
+    def _device_is_blank(self, device: str) -> bool:
+        mounts = self.paths.root / "proc/mounts"
+        if mounts.is_file() and any(line.split()[0].startswith(device)
+                                    for line in mounts.read_text(encoding="utf-8").splitlines() if line.split()):
+            return False
+        # blkid -p exits 2 when it finds no signature (no filesystem, LUKS header or partition table) on the device
+        return self.runner.run(["blkid", "-p", device], check=False) == 2
 
     def step_hostname(self) -> None:
         host = self.seed.get("hostname")
@@ -285,7 +313,11 @@ class Firstboot:
 
     def step_pair(self) -> None:
         if read_json(self.paths.instance):
+            pairing.drop_secret(self.paths)  # a crash after the record and before the drop leaves no secret behind
             return
+        failed = read_json(self.paths.state / pairing.CLOUD_FAILED)
+        if failed:  # refused for good: never resend the provisioning secret
+            raise LayerError("cloud_claim_failed", str(failed.get("code") or "refused"))
         key = self.key()
         if not read_json(self.paths.pending):
             digest_file = self.paths.root / "usr/share/fabric-instance/image-manifest.digest"
@@ -297,10 +329,7 @@ class Firstboot:
         kw["consent"] = self.consent
         # A denied or expired request removes its pending file, so the unit's next run asks again with a new code.
         pairing.finish(self.paths, self.seed, self.door(), key, **kw)
-        seed = read_json(self.paths.seed_copy)
-        if seed and "provisioningSecret" in (seed.get("pairing") or {}):
-            seed["pairing"].pop("provisioningSecret", None)  # single use: the door dropped its hash at the claim
-            write_json(self.paths.seed_copy, seed)
+        pairing.drop_secret(self.paths)  # single use: the door dropped its hash at the claim
 
     def step_beacon(self) -> None:
         beacon_mod.send(self.paths, self.key(), door=self.door())
