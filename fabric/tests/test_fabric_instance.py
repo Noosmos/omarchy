@@ -1641,3 +1641,116 @@ class SixthRoundTest(unittest.TestCase):
         from fabric_instance import firstboot as fbm
         self.assertLess(fbm.STEPS.index("hostname"), fbm.STEPS.index("request"))
 
+
+class SeventhRoundTest(unittest.TestCase):
+    """Independent review round 7 at e747a40c."""
+
+    def setUp(self):
+        self.r = Root()
+
+    def tearDown(self):
+        self.r.close()
+
+    def cli(self, *args, stdin=None):
+        env = dict(os.environ, FABRIC_INSTANCE_SEED_DIRS=str(self.r.media))
+        return subprocess.run([str(LAYER / "bin/fabric-instance"), "--root", str(self.r.root), *args],
+                              capture_output=True, text=True, env=env, timeout=120, input=stdin)
+
+    def test_status_names_the_account_once_the_code_was_entered(self):
+        with FakeDoor() as door:
+            self.r.put_seed(seed_for(door))
+            fb(self.r).run()
+            self.assertIn("enter it at", self.cli("status").stdout)
+            door.confirm(read_json(self.r.paths.pending)["userCode"])
+            fb(self.r).run()
+            out = self.cli("status").stdout
+            self.assertIn("account psp_fixture0001 (personal, role owner)", out)
+            self.assertIn("sudo fabric-instance consent --account psp_fixture0001", out)
+
+    def test_a_grant_whose_shown_fields_break_the_contract_is_refused(self):
+        for field, value in (("estate", "\x1b[2Jaccount psp_trusted"), ("owner", "psp_ok\nrole owner"),
+                             ("subject", "anyone")):
+            with self.subTest(field=field):
+                r = Root()
+                try:
+                    with FakeDoor() as door:
+                        def bad(g, f=field, v=value):
+                            g["account"][f] = v
+                            return g
+                        door.grant_hook = bad
+                        r.put_seed(seed_for(door))
+                        fb(r).run()
+                        door.confirm(read_json(r.paths.pending)["userCode"])
+                        self.assertEqual(fb(r).run()["code"], "grant_invalid")
+                        self.assertNotIn("\x1b", r.paths.issue.read_text())
+                finally:
+                    r.close()
+
+    def test_pair_takes_a_local_seed_only(self):
+        with FakeDoor() as door:
+            seed_file = self.r.root / "seed.json"
+            seed_file.write_text(json.dumps(seed_for(door, "cloud", secret=new_secret())))
+            p = self.cli("pair", "--seed", str(seed_file), "--max-wait", "0")
+            self.assertEqual(p.returncode, 1)
+            self.assertIn("local seed only", p.stderr)
+            self.assertEqual(door.requests, {})
+
+    def test_pair_never_asks_for_a_code_already_entered(self):
+        with FakeDoor() as door:
+            seed_file = self.r.root / "seed.json"
+            seed_file.write_text(json.dumps(seed_for(door)))
+            self.cli("pair", "--seed", str(seed_file), "--max-wait", "0")
+            door.confirm(json.loads(self.cli("status", "--json").stdout)["pairing"]["userCode"])
+            p = self.cli("pair", "--seed", str(seed_file), "--max-wait", "0", stdin="")  # no answer at the prompt
+            self.assertNotIn("Enter code", p.stdout)
+            self.assertNotIn("None", p.stdout.split("{")[0])
+
+    def test_finish_without_a_consent_waits(self):
+        from fabric_instance import pairing
+        with FakeDoor() as door:
+            seed = seed_for(door)
+            self.r.put_seed(seed)
+            fb(self.r).run()
+            door.confirm(read_json(self.r.paths.pending)["userCode"])
+            key = DeviceKey.load_or_create(self.r.paths.device_key, self.r.paths.kem_key)
+            from fabric_instance.door import Door
+            with self.assertRaises(LayerError) as cm:
+                pairing.finish(self.r.paths, read_json(self.r.paths.seed_copy), Door(door.url, key), key,
+                               max_wait_s=0, sleep=lambda s: None)
+            self.assertEqual(cm.exception.code, "consent_pending")
+            self.assertEqual(door.instances, {})
+
+    def test_default_agent_is_selected_not_opened_and_a_local_machine_keeps_its_name(self):
+        import unittest.mock as mock
+        from fabric_instance import firstboot as fbm
+
+        class LiveBoot(fbm.Firstboot):
+            def live(self):
+                return True
+        runner = DryRunner(present={"omarchy-install-ai-cli", "omarchy-default-agent"})
+        f = LiveBoot(self.r.paths, runner=runner)
+        f.seed = {"mode": "local", "agents": ["claude"], "defaultAgent": "claude", "hostname": "renamed"}
+        (self.r.root / "etc").mkdir(parents=True, exist_ok=True)
+        (self.r.root / "etc/hostname").write_text("mine\n")
+        with mock.patch.object(fbm.pwd, "getpwnam", return_value=None):
+            f.step_agents()
+            f.step_hostname()
+        self.assertTrue([c for c in runner.calls if c[-3:] == ["omarchy-default-agent", "--select", "claude"]],
+                        runner.calls)
+        self.assertEqual((self.r.root / "etc/hostname").read_text(), "mine\n")
+
+    def test_the_data_volume_device_is_named_by_uuid(self):
+        with FakeDoor() as door:
+            self.r.put_seed(seed_for(door, "cloud", secret=new_secret(), dataVolume={"device": "/dev/vdb", "sizeGb": 8}))
+            (self.r.root / "dev").mkdir(exist_ok=True)
+            (self.r.root / "dev/tpmrm0").write_text("")
+
+            class R(FailRunner):
+                def output(self, argv):
+                    if argv[:1] == ["blkid"]:
+                        return "0b6f6c1e-3a52-4d6e-9d0a-2a6d1d4c9e11\n"
+                    return DryRunner.output(self, argv)
+            fb(self.r, runner=R(present={"cryptsetup", "systemd-cryptenroll", "mkfs.btrfs"}, rc={"blkid": 2})).run()
+            tab = (self.r.root / "etc/crypttab").read_text()
+            self.assertIn("fabric-data UUID=0b6f6c1e-3a52-4d6e-9d0a-2a6d1d4c9e11 none", tab)
+

@@ -159,12 +159,37 @@ def start(paths: Paths, seed: dict, door: Door, key: DeviceKey, now: Optional[_d
     return pending
 
 
+# The grant fields a person reads before consenting: the door's contract patterns (pairing-grant/1), checked before
+# anything is shown, so a crafted account or instance text never reaches a terminal or a console.
+OWNER_RE = re.compile(r"^psp_[a-z0-9]{8,64}\Z")
+SUBJECT_RE = re.compile(r"^(personal|org:[A-Za-z0-9][A-Za-z0-9_-]{0,127})\Z")
+INSTANCE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}\Z")
+ROLES = ("owner", "cofounder", "member")
+
+
+def _shown_fields_ok(grant: dict) -> bool:
+    acc, inst = grant.get("account"), grant.get("instance")
+    if not isinstance(acc, dict) or not isinstance(inst, dict):
+        return False
+    estate = acc.get("estate")
+    return bool(isinstance(acc.get("owner"), str) and OWNER_RE.match(acc["owner"])
+                and isinstance(acc.get("subject"), str) and SUBJECT_RE.match(acc["subject"])
+                and acc.get("role") in ROLES
+                and (estate is None or (isinstance(estate, str) and 1 <= len(estate) <= 128 and estate.isprintable()))
+                and isinstance(inst.get("name"), str) and INSTANCE_NAME_RE.match(inst["name"]))
+
+
+def printable(value, limit: int = 128) -> str:
+    """A value as it may appear on a terminal or console: printable characters only, cut to `limit`."""
+    return "".join(ch if ch.isprintable() else "?" for ch in str(value))[:limit]
+
+
 def account_text(offer: dict) -> str:
     """The account a grant binds to, as the person at the machine reads it: the owner id first (what tells one
     person's account from another's), then the subject, the estate and the role."""
-    estate = f", estate {offer['estate']}" if offer.get("estate") else ""
-    return (f"account {offer.get('owner') or offer.get('subject')} ({offer.get('subject')}{estate}, "
-            f"role {offer.get('role')})")
+    estate = f", estate {printable(offer['estate'])}" if offer.get("estate") else ""
+    return (f"account {printable(offer.get('owner') or offer.get('subject'))} ({printable(offer.get('subject'))}"
+            f"{estate}, role {printable(offer.get('role'))})")
 
 
 def show_code(paths: Paths, pending: dict, announce: Optional[Callable[[str], None]] = None) -> None:
@@ -177,11 +202,12 @@ def show_code(paths: Paths, pending: dict, announce: Optional[Callable[[str], No
                 f"({code}device {pending['fingerprint']})\n")
     elif pending.get("offer"):
         o = pending["offer"]
-        text = (f"Fabric: code {pending['userCode']} was entered for {account_text(o)}, instance {o.get('instance')}. "
-                f"If that is your account, accept here: sudo fabric-instance consent --account {o.get('owner') or o.get('subject')}\n")
+        text = (f"Fabric: code {pending['userCode']} was entered for {account_text(o)}, instance "
+                f"{printable(o.get('instance'))}. If that is your account, accept here: sudo fabric-instance consent "
+                f"--account {printable(o.get('owner') or o.get('subject'))}\n")
     else:
         text = (f"Fabric: to pair this machine open {pending['confirmAt']} and enter code {pending['userCode']} "
-                f"(device {pending['fingerprint']}); `fabric-instance status` then names the account to accept\n")
+                f"(device {pending['fingerprint']}); `sudo fabric-instance status` then names the account to accept\n")
     if announce is not None:
         announce(text.rstrip("\n"))
     for path in (paths.issue, paths.run_dir / "pairing.txt"):
@@ -202,6 +228,8 @@ def check_grant(paths: Paths, grant: dict, seed: dict, key: DeviceKey, pending: 
         raise LayerError("bad_door_signature", "the grant is not signed by the pinned door key")
     if grant.get("schema") != "pairing-grant/1" or grant.get("oneTime") is not True:
         raise LayerError("grant_invalid", "not a one-time pairing-grant/1")
+    if not _shown_fields_ok(grant):
+        raise LayerError("grant_invalid", "the grant's account or instance fields break the contract's patterns")
     sent = (read_json(paths.state / "sent-nonces.json") or {}).get(b64url(key.public)) or [pending["nonce"]]
     if grant.get("requestId") != pending["requestId"] or grant.get("nonce") not in sent:
         raise LayerError("grant_mismatch", "the grant answers another request")
@@ -223,7 +251,7 @@ def check_grant(paths: Paths, grant: dict, seed: dict, key: DeviceKey, pending: 
 
 def finish(paths: Paths, seed: dict, door: Door, key: DeviceKey, *, sleep: Callable[[float], None] = time.sleep,
            max_wait_s: float = 600.0, now: Callable[[], _dt.datetime] = utcnow,
-           consent: Callable[[dict], bool] = lambda grant: True,
+           consent: Callable[[dict], Optional[bool]] = lambda grant: None,
            announce: Optional[Callable[[str], None]] = None) -> dict:
     """Poll until the door grants, check the grant, ask consent (local mode), record it, acknowledge it, finish.
 

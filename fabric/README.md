@@ -28,7 +28,7 @@ Every Fabric file lives under `fabric/`, so upstream Omarchy merges into this fo
 
 | Path | What it is |
 | --- | --- |
-| `lib/fabric_instance/` | the layer (Python standard library only): seed checks, the device keys (Ed25519 per RFC 8032 and X25519 per RFC 7748, pure Python), the pairing client, the signed beacon, the resumable first boot (identity, seed, an early pairing request for a cloud VM, encrypted data volume, hostname, SSH, agents installed by Omarchy and set up as the instance user, pairing, beacon) |
+| `lib/fabric_instance/` | the layer (Python standard library only): seed checks, the device keys (Ed25519 per RFC 8032 and X25519 per RFC 7748, pure Python), the pairing client, the signed beacon, the resumable first boot (identity, seed, an early pairing request for a cloud VM, encrypted data volume, hostname (a cloud VM takes the seed's; a person's machine keeps its own), SSH, agents installed by Omarchy and set up as the instance user, pairing, beacon) |
 | `bin/fabric-instance` | the command: `seed-check`, `pair`, `consent`, `firstboot`, `beacon`, `status`, `generalise` |
 | `system/` | `fabric-instance-cidata.service` (mounts a seed drive read-only), `fabric-instance-firstboot.service`, `fabric-instance-beacon.service` and `.timer` |
 | `install/fabric-layer.sh` | installs the layer into `/` or an image build's target root; idempotent |
@@ -79,7 +79,7 @@ The door key is pinned by the seed: a grant signed by any other key is refused, 
 
 A local machine binds only when the person at it accepts: at the `pair` prompt, or, while the first-boot unit waits,
 with `sudo fabric-instance consent` once the machine names the account the code was entered for. The code and,
-later, the account (owner id, subject, estate, role) are shown by `fabric-instance status`, in
+later, the account (owner id, subject, estate, role) are shown by `sudo fabric-instance status`, in
 `/run/fabric-instance/pairing.txt` and on text consoles (`/etc/issue.d`; Omarchy's graphical greeter does not read it),
 and `fabric-instance pair` prints them in its terminal as soon as they are known. `consent` shows the account and asks
 on a terminal; without one it needs `--account` with the id the machine names. That consent holds for that one grant: it goes with its request when the request ends, so it never accepts a later code or an
@@ -106,7 +106,7 @@ pairing only. A cloud VM keeps its key: the cloud pinned it.
 | Step | Machine | Door |
 | --- | --- | --- |
 | 1 | makes an Ed25519 device key and an X25519 key (0600) and sends `pairing-request/1`, self-signed, with a fresh ULID and a 32-byte nonce | checks the self-signature, the clock (300 s), that the key and nonce are new and the key was never used for another pairing; a cloud request also checks the Provision secret against its order |
-| 2 | derives the code: 40 bits of SHA-256(`fabric-pair-code/1`, 0x00, key, nonce) in Crockford base32, `XXXX-XXXX`; shows it with the key fingerprint (`pair`'s terminal, `fabric-instance status`, `/run/fabric-instance/pairing.txt`, text consoles) | derives the same code, so a relay that swaps the key changes the code |
+| 2 | derives the code: 40 bits of SHA-256(`fabric-pair-code/1`, 0x00, key, nonce) in Crockford base32, `XXXX-XXXX`; shows it with the key fingerprint (`pair`'s terminal, `sudo fabric-instance status`, `/run/fabric-instance/pairing.txt`, text consoles) | derives the same code, so a relay that swaps the key changes the code |
 | 3 | polls with `fabric-call/1` signed headers at the door's pace | the person confirms: types the code (local) or presses confirm on the order (cloud) |
 | 4 | gets `pairing-grant/1`; checks the pinned door signature, the request, key, key id and nonce echoes, `oneTime`, a lifetime of at most 900 s (local) or 24 hours (cloud), no sealed items yet, the mode | |
 | 5 | local mode: asks the person at the machine to accept the binding (`fabric-instance pair`, or `fabric-instance consent` after the machine names the account); with no answer yet it waits; acknowledges once | marks the grant consumed; a second read answers 410 |

@@ -269,7 +269,10 @@ class Firstboot:
                 keyfile.unlink()
         etc = self.paths.root / "etc"
         etc.mkdir(parents=True, exist_ok=True)
-        lines = {"crypttab": f"fabric-data {target} none luks,tpm2-device=auto,nofail",
+        # A device is named by its LUKS UUID: kernel names such as /dev/vdb can change between boots.
+        uuid = self.runner.output(["blkid", "-s", "UUID", "-o", "value", target]).strip() if dv.get("device") else ""
+        source = f"UUID={uuid}" if re.match(r"^[0-9a-fA-F-]{36}\Z", uuid) else target
+        lines = {"crypttab": f"fabric-data {source} none luks,tpm2-device=auto,nofail",
                  "fstab": "/dev/mapper/fabric-data /var/lib/fabric-instance/data btrfs noatime,compress=zstd:1,nofail 0 0"}
         for name, line in lines.items():
             f = etc / name
@@ -296,8 +299,9 @@ class Firstboot:
         return self.runner.run(["blkid", "-p", device], check=False) == 2
 
     def step_hostname(self) -> None:
+        """A cloud VM takes the seed's name; a person's own machine keeps the name they gave it."""
         host = self.seed.get("hostname")
-        if host:
+        if host and self.seed.get("mode") == "cloud":
             (self.paths.root / "etc").mkdir(parents=True, exist_ok=True)
             (self.paths.root / "etc/hostname").write_text(host + "\n", encoding="utf-8")
             os.chmod(self.paths.root / "etc/hostname", 0o644)  # the unit's umask is 0077
@@ -400,7 +404,8 @@ class Firstboot:
                         self.runner.run(as_user + cmd, check=False)
         default = self.seed.get("defaultAgent")
         if has_user and default in packages and self.runner.which("omarchy-default-agent"):
-            self.runner.run(as_user + ["omarchy-default-agent", default], check=False)
+            # --select sets the default without opening the agent (plain use would exec it from a system unit)
+            self.runner.run(as_user + ["omarchy-default-agent", "--select", default], check=False)
         rec = self.paths.state / "agents.json"
         write_json(rec, {"installed": sorted(packages), "failed": sorted(set(failed)), "at": iso(self.now())})
         if failed:

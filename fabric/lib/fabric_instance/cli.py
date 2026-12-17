@@ -114,6 +114,10 @@ def main(argv=None) -> int:
             return 0
         if a.cmd == "pair":
             doc = load_seed(a.seed)
+            if doc.get("mode") != "local":
+                # a cloud seed binds with no question to an order; on a person's keyboard only a local seed is taken
+                print("pair: this is a cloud seed; `pair` takes a local seed only", file=sys.stderr)
+                return 1
             if (paths.steps / "seed").exists():
                 if read_json(paths.seed_copy) != doc and not read_json(paths.instance):
                     print("pair: this machine already read another seed; run `fabric-instance generalise` to start "
@@ -137,8 +141,10 @@ def main(argv=None) -> int:
             fb = Firstboot(paths, max_wait_s=a.max_wait, consent=ask, announce=lambda t: print(t, flush=True))
             out = fb.run()
             p = read_json(paths.pending)  # only a live pairing: an expired one's code is never shown
-            if out["state"] != "done" and p:
+            if out["state"] != "done" and p and p.get("userCode") and not p.get("offer") and not p.get("ack"):
                 print(f"Enter code {p['userCode']} at {p['confirmAt']} (device {p['fingerprint']}), then run again.")
+            elif out["state"] != "done" and p:
+                print("The code was entered; run this again to finish.")
             print(json.dumps(out, sort_keys=True))
             return 0 if out["state"] == "done" else (EX_TEMPFAIL if out.get("code") in ("pairing_timeout", "busy")
                                                       else 1)
@@ -155,11 +161,20 @@ def main(argv=None) -> int:
             if a.json:
                 print(json.dumps(s, sort_keys=True, indent=2))
             else:
+                from .pairing import account_text, printable
                 done = [k for k, v in s["steps"].items() if v]
                 print(f"fabric-instance {s['layer']}: steps done {len(done)}/{len(STEPS)}; "
                       f"instance {s['instanceId'] or 'not paired'}")
-                if s["pairing"]:
-                    print(f"pairing code {s['pairing']['userCode']} (device {s['pairing']['fingerprint']})")
+                pr = s["pairing"]
+                if pr and pr.get("offer"):
+                    o = pr["offer"]
+                    print(f"pairing code {pr['userCode']} was entered for {account_text(o)}, instance "
+                          f"{printable(o.get('instance'))}; accept it with: sudo fabric-instance consent --account "
+                          f"{printable(o.get('owner') or o.get('subject'))}")
+                elif pr and pr.get("userCode"):
+                    print(f"pairing code {pr['userCode']} (device {pr['fingerprint']}): enter it at {pr['confirmAt']}")
+                elif pr:
+                    print(f"pairing waits for the door (device {pr['fingerprint']})")
             return 0
         if a.cmd == "generalise":
             paths.state.mkdir(parents=True, exist_ok=True)
