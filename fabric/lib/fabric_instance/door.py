@@ -104,11 +104,11 @@ class Door:
         # A 403 or 410 is the door's answer only with the door's own JSON; a proxy's or firewall's page is not
         code = str((payload.get("error") or {}).get("code") if isinstance(payload.get("error"), dict)
                    else payload.get("state") or "")
-        if status == 403 and code in ("denied", "forbidden"):
+        if status == 403 and code == "denied":  # another 403 of the door's (forbidden, address_mismatch) is no denial
             return {"state": "denied"}
         if status == 410 and code in ("gone", "expired", "consumed", "burnt", "contested"):
             return {"state": "expired"}
-        if status in (403, 410):
+        if status in (403, 410) and not isinstance(payload.get("error"), dict):
             raise LayerError("door_unreachable", f"http {status} without the door's answer")
         raise self._refused(status, payload)
 

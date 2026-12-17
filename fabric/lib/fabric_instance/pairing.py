@@ -84,8 +84,16 @@ CLOUD_FAILED = "pairing-failed.json"
 ACK_NAMES = {"http_410": "gone", "http_404": "not_found"}
 
 
+def _transient(code: str) -> bool:
+    """Not the door's decision: no answer, or a server error by any name (door.py calls every 5xx door_unreachable)."""
+    return code == "door_unreachable" or bool(re.match(r"^http_5\d\d$", code or ""))
+
+
+CONSENT = "consent"  # in the state folder: the person's unattended consent, bound to one grant (`fabric-instance consent`)
+
+
 def _abandon(paths: Paths, seed: dict, code: str = "") -> None:
-    for f in (paths.pending, paths.state / "grant.json"):
+    for f in (paths.pending, paths.state / "grant.json", paths.state / CONSENT):
         if f.exists():
             f.unlink()
     clear_code(paths)
@@ -112,8 +120,9 @@ def start(paths: Paths, seed: dict, door: Door, key: DeviceKey, now: Optional[_d
     body = {"schema": "pairing-request/1", "requestId": new_ulid(t), "purpose": "create", "mode": seed["mode"],
             "deviceKey": {"alg": "ed25519", "publicKey": b64url(key.public)},
             "kemPublicKey": b64url(key.kem_public), "nonce": nonce, "machine": machine_facts(paths),
-            # one of appVersion and imageManifestDigest is non-null: an image VM names its manifest, a machine that
-            # installed the layer by hand names the layer as its app
+            # one of appVersion and imageManifestDigest is non-null. An image VM would name its manifest, but no build
+            # can write the digest into the image it describes (an open point of the door's contract); until the seed
+            # or the metadata service carries it, every machine names the layer as its app
             "software": {"appVersion": None if image_digest else LAYER_VERSION, "imageManifestDigest": image_digest,
                          "connectorVersion": LAYER_VERSION},
             "requestedAt": iso(t)}
@@ -152,9 +161,13 @@ def show_code(paths: Paths, pending: dict) -> None:
     if pending["mode"] == "cloud":
         text = (f"Fabric: confirm this machine in your account at {pending['confirmAt']} "
                 f"(code {pending['userCode']}, device {pending['fingerprint']})\n")
+    elif pending.get("offer"):
+        o = pending["offer"]
+        text = (f"Fabric: code {pending['userCode']} was entered for account {o.get('subject')} (role {o.get('role')}), "
+                f"instance {o.get('instance')}. If that is you, accept here: sudo fabric-instance consent\n")
     else:
         text = (f"Fabric: to pair this machine open {pending['confirmAt']} and enter code {pending['userCode']} "
-                f"(device {pending['fingerprint']}), then accept here: sudo fabric-instance consent\n")
+                f"(device {pending['fingerprint']}); this screen then names the account to accept\n")
     for path in (paths.issue, paths.run_dir / "pairing.txt"):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
@@ -213,6 +226,8 @@ def finish(paths: Paths, seed: dict, door: Door, key: DeviceKey, *, sleep: Calla
             if exc.code in ("not_found", "http_404"):  # the door never got the request: the next run asks anew
                 _abandon(paths, seed, "pairing_lost")
                 raise LayerError("pairing_lost", "the door holds no such request; the next run asks again")
+            if not _transient(exc.code):  # the door refused the poll itself: polling again cannot help
+                _abandon(paths, seed, "poll_" + exc.code)
             raise
         state = ans["state"]
         if state in ("pending", "slow_down", "granted") and not (paths.run_dir / "pairing.txt").is_file():
@@ -240,7 +255,16 @@ def finish(paths: Paths, seed: dict, door: Door, key: DeviceKey, *, sleep: Calla
             _abandon(paths, seed, "grant_expired")
         raise
     answer = True if seed["mode"] == "cloud" else consent(grant)
-    if answer is None:  # nobody has answered at the machine yet: no ack, the grant stays at the door until it expires
+    if answer is None:
+        # Nobody has answered at the machine yet: no ack, the grant stays at the door until it expires. The machine
+        # names the account the code was entered for, and an unattended consent is given for this grant only.
+        acc, inst = grant.get("account") or {}, grant.get("instance") or {}
+        offer = {"grantId": grant["grantId"], "subject": acc.get("subject"), "role": acc.get("role"),
+                 "instance": inst.get("name") or grant.get("instanceId"), "expiresAt": grant.get("expiresAt")}
+        if pending.get("offer") != offer:
+            pending["offer"] = offer
+            write_json(paths.pending, pending)
+            show_code(paths, pending)
         raise LayerError("consent_pending", "the binding waits for the person at this machine: fabric-instance consent")
     accepted = bool(answer)
     if parse_iso(grant["expiresAt"]) <= now():  # the person took longer than the grant lives
@@ -249,6 +273,8 @@ def finish(paths: Paths, seed: dict, door: Door, key: DeviceKey, *, sleep: Calla
     write_json(paths.state / "grant.json", grant)  # sealed items stay sealed to the KEM key
     pending["ack"] = {"grantId": grant["grantId"], "localInstanceId": new_ulid(now()), "accepted": accepted}
     write_json(paths.pending, pending)
+    if (paths.state / CONSENT).exists():  # used up only now, after the expiry check: one consent, one binding
+        (paths.state / CONSENT).unlink()
     return _acknowledge(paths, seed, door, key, pending, now)
 
 
@@ -260,7 +286,7 @@ def _acknowledge(paths: Paths, seed: dict, door: Door, key: DeviceKey, pending: 
                                                  "grantId": a["grantId"], "localInstanceId": a["localInstanceId"],
                                                  "accepted": a["accepted"], "at": iso(now())}))
     except LayerError as exc:
-        if exc.code != "door_unreachable":
+        if not _transient(exc.code):
             # The door answered and refused this ack. A door answers a repeated ack with its first result, so a refusal
             # means it holds no ack of ours and repeating it can never succeed: start over. On a cloud VM only a final
             # code (CLOUD_FINAL) drops the provisioning secret; anything else asks again with it.

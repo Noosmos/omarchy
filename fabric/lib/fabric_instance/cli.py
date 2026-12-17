@@ -80,9 +80,15 @@ def main(argv=None) -> int:
             return EX_TEMPFAIL if out.get("code") in ("pairing_timeout", "door_unreachable", "consent_pending",
                                                       "busy") else 1
         if a.cmd == "consent":
+            offer = (read_json(paths.pending) or {}).get("offer")
+            if not offer:
+                print("consent: nothing to accept yet; once the code is entered on the website this machine names the "
+                      "account, then run this again", file=sys.stderr)
+                return 1
             paths.state.mkdir(parents=True, exist_ok=True)
-            write_json(paths.state / "consent", {"by": "the person at this machine"})
-            print("consent recorded: the next pairing grant for this machine is accepted once")
+            write_json(paths.state / "consent", {"grantId": offer["grantId"], "by": "the person at this machine"})
+            print(f"consent recorded: instance {offer.get('instance')} for account {offer.get('subject')} "
+                  f"(role {offer.get('role')}), this grant only")
             return 0
         if a.cmd == "pair":
             doc = load_seed(a.seed)
@@ -145,6 +151,7 @@ def main(argv=None) -> int:
                       paths.state / "grant.json", paths.state / "consent", paths.state / "data-volume.json",
                       paths.state / "machine-salt", paths.state / "sent-nonces.json",
                       paths.state / "ssh-keys-added.json", paths.state / "pairing-failed.json", paths.etc_seed,
+                      paths.state / "agents.json", paths.pending.with_name(paths.pending.name + ".corrupt"),
                       paths.journal, paths.issue,
                       paths.root / "var/lib/fabric-data.img"):
                 if f.exists():

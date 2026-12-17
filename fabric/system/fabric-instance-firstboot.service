@@ -1,8 +1,9 @@
 [Unit]
 Description=Fabric instance first boot: seed, identity, agents, pairing, first beacon
 Documentation=file:///usr/share/doc/fabric-instance/README.md
-Wants=network-online.target
-After=network-online.target fabric-instance-cidata.service
+Wants=network-online.target time-sync.target
+# the pairing request carries the time and the door checks it within 300 s: wait for the clock where it is synced
+After=network-online.target time-sync.target fabric-instance-cidata.service
 ConditionPathExists=!/var/lib/fabric-instance/steps/done
 
 [Service]

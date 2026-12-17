@@ -20,16 +20,16 @@ from . import ed25519, x25519
 
 LAYER_VERSION = "0.1.0"
 
-INSTANCE_ID_RE = re.compile(r"^ins_[a-z0-9]{26}$")
-ULID_RE = re.compile(r"^[0-9A-HJKMNP-TV-Z]{26}$")
-UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
-KEY32_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
+INSTANCE_ID_RE = re.compile(r"^ins_[a-z0-9]{26}\Z")
+ULID_RE = re.compile(r"^[0-9A-HJKMNP-TV-Z]{26}\Z")
+UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
+KEY32_RE = re.compile(r"^[A-Za-z0-9_-]{43}\Z")
 CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
-B64URL_RE = re.compile(r"^[A-Za-z0-9_-]+$")
-HOSTNAME_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
-AGENT_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
-SSH_KEY_RE = re.compile(r"^(ssh-ed25519|ecdsa-sha2-nistp256|sk-ssh-ed25519@openssh\.com|ssh-rsa) [A-Za-z0-9+/=]+( .*)?$")
-TS_RE = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+B64URL_RE = re.compile(r"^[A-Za-z0-9_-]+\Z")
+HOSTNAME_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\Z")
+AGENT_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}\Z")
+SSH_KEY_RE = re.compile(r"^(ssh-ed25519|ecdsa-sha2-nistp256|sk-ssh-ed25519@openssh\.com|ssh-rsa) [A-Za-z0-9+/=]+( .*)?\Z")
+TS_RE = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\Z")
 
 SEED_SCHEMA = "fabric-node-seed/2"  # the account door's seed name (role instance); /1 is the estate node seed
 SEED_FILE_NAMES = ("fabric-node-seed.json",)
@@ -305,18 +305,37 @@ def write_json(path: Path, obj: Any, mode: int = 0o600) -> None:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(obj, fh, indent=2, sort_keys=True, ensure_ascii=False)
             fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())  # a power loss never leaves an empty or cut-off state file behind the rename
         os.replace(tmp, str(path))
+        _fsync_dir(path.parent)
     except BaseException:
         if os.path.exists(tmp):
             os.unlink(tmp)
         raise
 
 
+def _fsync_dir(folder: Path) -> None:
+    try:
+        fd = os.open(str(folder), os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
 def read_json(path: Path) -> Optional[Any]:
+    """The document, None when the file is absent; a file that is not JSON is a named failure, never a traceback."""
     try:
         return json.loads(Path(path).read_text(encoding="utf-8"))
     except FileNotFoundError:
         return None
+    except (ValueError, UnicodeDecodeError):
+        raise LayerError("state_corrupt", f"{Path(path).name} is not readable JSON")
 
 
 def append_jsonl(path: Path, obj: dict, mode: int = 0o640) -> None:

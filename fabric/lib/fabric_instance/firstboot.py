@@ -17,6 +17,7 @@ import urllib.error
 import urllib.request
 import shutil
 import subprocess
+import time
 from pathlib import Path
 from typing import Callable, List, Optional
 
@@ -27,6 +28,13 @@ from .core import (DeviceKey, LayerError, Paths, _secret_file, append_jsonl, iso
 from .door import NO_REDIRECT, Door
 
 STEPS = ("identity", "seed", "request", "datavolume", "hostname", "ssh", "agents", "pair", "beacon", "done")
+REQUEST_RETRY_S = (5, 10, 20, 30, 30, 30)  # the early cloud request: about two minutes of retries
+SSHD_DROPIN = "etc/ssh/sshd_config.d/05-fabric-instance.conf"
+SSHD_HARDENING = ("# Fabric instance: SSH by key only (written by fabric-instance first boot)\n"
+                  "PasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitRootLogin no\n"
+                  "AuthenticationMethods publickey\n")
+SSHD_EXPECT = ("passwordauthentication no", "kbdinteractiveauthentication no", "permitrootlogin no",
+               "authenticationmethods publickey")
 
 
 METADATA_URLS_FILE = "usr/share/fabric-instance/metadata-urls"
@@ -100,15 +108,23 @@ class Firstboot:
         # `fabric-instance pair`, or unattended by a `consent` file they placed. Cloud mode needs none (the order fixed it).
         self.consent = consent or self._consent_file
 
-    def _consent_file(self, grant: dict) -> bool:
-        """An unattended local consent the person placed: good for one binding only, so it is used up here."""
-        f = self.paths.state / "consent"
-        if not f.exists():
-            return None  # not answered yet: the unit keeps waiting, it never refuses for the person
-        f.unlink()
-        return True
+    def _consent_file(self, grant: dict) -> Optional[bool]:
+        """An unattended local consent the person gave with `fabric-instance consent` after the machine named the
+        account: it holds for that grant only (pairing.finish uses it up), so a consent never carries over to a later
+        request or to an account the person did not see."""
+        try:
+            given = read_json(self.paths.state / pairing.CONSENT)
+        except LayerError:
+            given = None  # an old or broken consent file accepts nothing
+        if isinstance(given, dict) and given.get("grantId") == grant.get("grantId"):
+            return True
+        return None  # not answered for this grant: the unit keeps waiting, it never refuses for the person
 
     # -- bookkeeping
+    def live(self) -> bool:
+        """True on the machine itself; under another root (tests, an image build's target) nothing system-wide runs."""
+        return str(self.paths.root) == "/"
+
     def done(self, step: str) -> bool:
         return (self.paths.steps / step).exists()
 
@@ -134,7 +150,7 @@ class Firstboot:
     def step_seed(self) -> None:
         src = locate_seed(self.paths)
         label = self.paths.root / "dev/disk/by-label/cidata"
-        if src is None and label.exists() and str(self.paths.root) == "/":
+        if src is None and label.exists() and self.live():
             # the seed drive appeared after the cidata unit's one-time check: mount it now, read-only
             target = self.paths.run_dir / "private" / "cidata"
             target.mkdir(parents=True, exist_ok=True)
@@ -177,7 +193,7 @@ class Firstboot:
                 key.unlink()
         if self.runner.which("ssh-keygen"):  # makes only the host keys that are missing
             self.runner.run(["ssh-keygen", "-A"], check=False)
-        if self.runner.which("systemctl") and str(self.paths.root) == "/":
+        if self.runner.which("systemctl") and self.live():
             # a running sshd keeps serving the key it loaded; restart it on the new keys
             self.runner.run(["systemctl", "try-restart", "sshd.service"], check=False)
         self.paths.generic_marker.unlink()
@@ -208,7 +224,9 @@ class Firstboot:
             return
         target = dv.get("device") or "/var/lib/fabric-data.img"
         mount = self.paths.state / "data"
-        if dv.get("device") and not self._device_is_blank(dv["device"]):
+        prior = read_json(record) or {}
+        ours = prior.get("state") == "formatting" and prior.get("target") == target  # a run cut while making it
+        if dv.get("device") and not ours and not self._device_is_blank(dv["device"]):
             # a seed never formats a disk that holds anything: a signature, a partition table or a mount
             write_json(record, {"state": "deferred", "reason": "device-not-blank", "at": iso(self.now())})
             self.log("datavolume", "deferred", "device-not-blank")
@@ -219,6 +237,8 @@ class Firstboot:
         r = self.runner.run
         # A run killed after `cryptsetup open` leaves the mapping open, and every later format or open would fail.
         r(["cryptsetup", "close", "fabric-data"], check=False)
+        # Recorded before the format: a run cut after it finds a LUKS header it wrote itself, and makes the volume again
+        write_json(record, {"state": "formatting", "target": target, "at": iso(self.now())})
         try:
             _secret_file(keyfile, 64)  # 64 random bytes, 0600 in a 0700 folder on tmpfs
             if not dv.get("device"):
@@ -273,7 +293,7 @@ class Firstboot:
             (self.paths.root / "etc").mkdir(parents=True, exist_ok=True)
             (self.paths.root / "etc/hostname").write_text(host + "\n", encoding="utf-8")
             os.chmod(self.paths.root / "etc/hostname", 0o644)  # the unit's umask is 0077
-            if self.runner.which("hostnamectl") and str(self.paths.root) == "/":
+            if self.runner.which("hostnamectl") and self.live():
                 self.runner.run(["hostnamectl", "hostname", host], check=False)
 
     def step_ssh(self) -> None:
@@ -281,7 +301,7 @@ class Firstboot:
         if not keys:
             return
         user = os.environ.get("FABRIC_INSTANCE_USER", "fabric")
-        if str(self.paths.root) == "/":
+        if self.live():
             try:
                 pwd.getpwnam(user)
             except KeyError:
@@ -301,8 +321,20 @@ class Firstboot:
             write_json(rec, {"user": user, "keys": sorted(set((read_json(rec) or {}).get("keys", []) + add))})
         os.chmod(ssh_dir, 0o700)
         os.chmod(ak, 0o600)
-        if str(self.paths.root) == "/":
+        # Keys only, whatever the image's sshd defaults are: sshd takes the first value it reads and reads the
+        # drop-ins in name order, so 05- comes before Omarchy's 10-omarchy-hardening.conf and Arch's main file.
+        dropin = self.paths.root / SSHD_DROPIN
+        dropin.parent.mkdir(parents=True, exist_ok=True)
+        if not dropin.is_file() or dropin.read_text(encoding="utf-8") != SSHD_HARDENING:
+            dropin.write_text(SSHD_HARDENING, encoding="utf-8")
+        os.chmod(dropin, 0o644)
+        if self.live():
             self.runner.run(["chown", "-R", f"{user}:{user}", str(ssh_dir)], check=False)
+            if self.runner.which("sshd"):
+                effective = self.runner.output(["sshd", "-T"]).lower()
+                if not all(line in effective.splitlines() for line in SSHD_EXPECT):
+                    self.log("ssh", "skipped", "keys-only-unverified")  # sshd stays as it was: never opened unchecked
+                    return
             if self.runner.which("systemctl"):
                 self.runner.run(["systemctl", "enable", "--now", "sshd.service"], check=False)
             if self.runner.which("ufw"):
@@ -323,7 +355,7 @@ class Firstboot:
         home = f"/home/{user}"
         try:
             pwd.getpwnam(user)
-            has_user = str(self.paths.root) == "/"
+            has_user = self.live()
         except KeyError:
             has_user = False
         omarchy_path = next((p for p in ("/usr/share/omarchy", f"{home}/.local/share/omarchy")
@@ -342,9 +374,10 @@ class Firstboot:
                 packages[a] = package
             else:
                 failed.append(a)
-        # One transaction with fresh package lists (a clone may boot long after its image was made; Arch never
-        # installs from stale lists without the upgrade that goes with them).
-        if packages and self.runner.run(["pacman", "-Syu", "--noconfirm", "--needed", "--", *packages.values()],
+        # One transaction, as Omarchy's own omarchy-pkg-add does it: no system upgrade here, that is `omarchy update`
+        # (snapshot first, migrations; design D7). A clone whose package lists are too old to install from records the
+        # agents as failed, and the beacon's `agents-installed` check names it until an update.
+        if packages and self.runner.run(["pacman", "-S", "--noconfirm", "--needed", "--", *packages.values()],
                                         check=False) != 0:
             failed.extend(packages)
             packages = {}
@@ -375,10 +408,20 @@ class Firstboot:
         if self.seed.get("mode") != "cloud" or read_json(self.paths.instance) or read_json(self.paths.pending) \
                 or read_json(self.paths.state / pairing.CLOUD_FAILED):
             return
-        try:
-            self._start_pairing()
-        except LayerError as exc:
-            self.log("request", "deferred", exc.code)
+        # A door that cannot be reached yet (DNS or the route not up right after network-online) is tried again for
+        # about two minutes before the slow steps; a request whose answer was lost is adopted by the retry (the door
+        # answers a cloud key's live pairing).
+        for attempt, delay in enumerate(REQUEST_RETRY_S + (None,)):
+            try:
+                self._start_pairing()
+                return
+            except LayerError as exc:
+                if exc.code != "door_unreachable" or delay is None \
+                        or read_json(self.paths.state / pairing.CLOUD_FAILED):
+                    self.log("request", "deferred", exc.code)
+                    return
+                self.log("request", "retry", exc.code)
+                (self.sleep or time.sleep)(delay)
 
     def step_pair(self) -> None:
         if read_json(self.paths.instance):
@@ -401,12 +444,12 @@ class Firstboot:
     def step_beacon(self) -> None:
         beacon_mod.send(self.paths, self.key(), door=self.door())
         beacon_mod.write_cadence(self.paths, int((read_json(self.paths.instance) or {}).get("cadenceSeconds") or 300))
-        if self.runner.which("systemctl") and str(self.paths.root) == "/":
+        if self.runner.which("systemctl") and self.live():
             self.runner.run(["systemctl", "daemon-reload"], check=False)
             self.runner.run(["systemctl", "enable", "--now", "fabric-instance-beacon.timer"], check=False)
 
     def step_done(self) -> None:
-        if self.runner.which("systemctl") and str(self.paths.root) == "/":
+        if self.runner.which("systemctl") and self.live():
             self.runner.run(["systemctl", "disable", "fabric-instance-firstboot.service"], check=False)
 
     # -- the run
@@ -429,8 +472,22 @@ class Firstboot:
         results = {}
         if self.done("done"):
             return {"state": "done", "steps": {s: "done" for s in STEPS}}
-        if self.done("seed"):
-            self.seed = read_json(self.paths.seed_copy)
+        try:
+            if self.done("seed"):
+                self.seed = read_json(self.paths.seed_copy)
+        except LayerError as exc:
+            self.log("seed", "failed", exc.code)
+            return {"state": "failed", "at_step": "seed", "code": exc.code, "steps": results}
+        try:
+            read_json(self.paths.pending)
+        except LayerError:
+            # A cut-off pending pairing holds nothing that cannot be asked again: it is kept aside, never read again,
+            # and the pairing starts over as after any lost request (a local machine with new keys, since the door
+            # uses a key for one pairing only; a cloud VM with its pinned key, whose live pairing the door answers).
+            self.paths.pending.replace(self.paths.pending.with_name(self.paths.pending.name + ".corrupt"))
+            if self.seed:
+                pairing._abandon(self.paths, self.seed, "state_corrupt")
+            self.log("pair", "reset", "state_corrupt")
         for step in STEPS:
             if self.done(step):
                 results[step] = "done"
